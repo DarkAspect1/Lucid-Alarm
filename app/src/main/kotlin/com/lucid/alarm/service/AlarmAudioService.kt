@@ -777,7 +777,6 @@ class AlarmAudioService : Service() {
             .setContentText(formattedTime)
             .also { if (safeLargeIcon != null) it.setLargeIcon(safeLargeIcon) }
             .setColor(accentArgb)
-            .setColorized(true)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -836,7 +835,10 @@ class AlarmAudioService : Service() {
         putInt(NOWBAR_CHIP_BG_COLOR, accentArgb)
         runCatching {
             Icon.createWithBitmap(nowBar.largeIcon(NowBarNotification.Kind.ALARM, accentArgb, isDark))
-        }.getOrNull()?.let { putParcelable(NOWBAR_CHIP_ICON, it) }
+        }.getOrNull()?.let { icon ->
+            putParcelable(NOWBAR_CHIP_ICON, icon)
+            putParcelable("android.ongoingActivityNoti.secondaryInfoIcon", icon)
+        }
         putString(NOWBAR_CHIP_EXPANDED_TEXT, formattedTime)
         putInt(NOWBAR_ACTION_TYPE, 1)
         putInt(NOWBAR_ACTION_PRIMARY_SET, 0)
@@ -856,24 +858,6 @@ class AlarmAudioService : Service() {
             Log.e(TAG, "Unable to enter snoozed foreground state", e)
             stopAlarmAndSelf()
             return
-        }
-        startSnoozeTicker()
-    }
-
-    private fun startSnoozeTicker() {
-        snoozeTickerJob?.cancel()
-        snoozeTickerJob = serviceScope.launch {
-            val notificationManager =
-                getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            while (isActive) {
-                val remaining = snoozeTriggerAtMillis - System.currentTimeMillis()
-                if (remaining <= 0L) break
-                notificationManager.notify(
-                    FOREGROUND_NOTIFICATION_ID,
-                    buildSnoozedNotification(remaining)
-                )
-                delay(1_000L)
-            }
         }
     }
 
@@ -903,7 +887,7 @@ class AlarmAudioService : Service() {
 
         val builder = NotificationCompat.Builder(this, CHANNEL_SNOOZE)
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
-            .setContentTitle("${getString(R.string.notification_snooze_title)} • $countdown")
+            .setContentTitle(getString(R.string.notification_snooze_title))
             .setContentText(secondary)
             .also { b ->
                 runCatching {
@@ -911,14 +895,16 @@ class AlarmAudioService : Service() {
                 }.getOrNull()?.let { icon -> b.setLargeIcon(icon) }
             }
             .setColor(accentArgb)
-            .setColorized(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(true)
             .setAutoCancel(false)
             .setOnlyAlertOnce(true)
-            .setShowWhen(false)
+            .setWhen(snoozeTriggerAtMillis)
+            .setUsesChronometer(true)
+            .setChronometerCountDown(true)
+            .setShowWhen(true)
             .addAction(
                 buildNowBarAction(
                     R.drawable.ic_action_close,
@@ -952,7 +938,10 @@ class AlarmAudioService : Service() {
         putInt(NOWBAR_CHIP_BG_COLOR, accentArgb)
         runCatching {
             Icon.createWithBitmap(nowBar.largeIcon(NowBarNotification.Kind.ALARM, accentArgb, isDark))
-        }.getOrNull()?.let { putParcelable(NOWBAR_CHIP_ICON, it) }
+        }.getOrNull()?.let { icon ->
+            putParcelable(NOWBAR_CHIP_ICON, icon)
+            putParcelable("android.ongoingActivityNoti.secondaryInfoIcon", icon)
+        }
         putString(NOWBAR_CHIP_EXPANDED_TEXT, primary)
         putInt(NOWBAR_ACTION_TYPE, 1)
         putInt(NOWBAR_ACTION_PRIMARY_SET, 0)
@@ -1125,11 +1114,15 @@ class AlarmAudioService : Service() {
                 notificationManager.createNotificationChannel(ringingChannel)
             }
 
-            if (notificationManager.getNotificationChannel(CHANNEL_SNOOZE) == null) {
+            val existingSnooze = notificationManager.getNotificationChannel(CHANNEL_SNOOZE)
+            if (existingSnooze == null || existingSnooze.importance == NotificationManager.IMPORTANCE_MIN) {
+                if (existingSnooze != null) {
+                    runCatching { notificationManager.deleteNotificationChannel(CHANNEL_SNOOZE) }
+                }
                 val snoozeChannel = NotificationChannel(
                     CHANNEL_SNOOZE,
                     "Snoozed Alarms",
-                    NotificationManager.IMPORTANCE_LOW
+                    NotificationManager.IMPORTANCE_DEFAULT
                 ).apply {
                     description = "Live countdown while an alarm is snoozed"
                     setShowBadge(false)

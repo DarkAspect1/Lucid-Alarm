@@ -62,8 +62,25 @@
             android:theme="@style/Theme.Lucid.Ringing">
         </activity>
 
+        <activity
+            android:name=".TimerRingingActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:showOnLockScreen="true"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:theme="@style/Theme.Lucid.Ringing">
+        </activity>
+
         <receiver
             android:name=".receiver.AlarmReceiver"
+            android:exported="false" />
+
+        <receiver
+            android:name=".receiver.TimerReceiver"
             android:exported="false" />
 
         <receiver
@@ -95,7 +112,11 @@
         <service
             android:name=".service.AlarmAudioService"
             android:foregroundServiceType="mediaPlayback"
-            android:exported="false" />
+            android:exported="false">
+            <meta-data
+                android:name="com.samsung.android.support.ongoing_activity"
+                android:value="true" />
+        </service>
         <service
             android:name=".service.TimerService"
             android:foregroundServiceType="specialUse"
@@ -103,6 +124,9 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="timer_and_stopwatch" />
+            <meta-data
+                android:name="com.samsung.android.support.ongoing_activity"
+                android:value="true" />
         </service>
         <service
             android:name=".service.StopwatchService"
@@ -111,6 +135,9 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="timer_and_stopwatch" />
+            <meta-data
+                android:name="com.samsung.android.support.ongoing_activity"
+                android:value="true" />
         </service>
         <service
             android:name=".service.MultiTimerSlot1Service"
@@ -119,6 +146,9 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="timer_and_stopwatch" />
+            <meta-data
+                android:name="com.samsung.android.support.ongoing_activity"
+                android:value="true" />
         </service>
         <service
             android:name=".service.MultiTimerSlot2Service"
@@ -127,6 +157,9 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="timer_and_stopwatch" />
+            <meta-data
+                android:name="com.samsung.android.support.ongoing_activity"
+                android:value="true" />
         </service>
         <service
             android:name=".service.MultiTimerSlot3Service"
@@ -135,6 +168,9 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="timer_and_stopwatch" />
+            <meta-data
+                android:name="com.samsung.android.support.ongoing_activity"
+                android:value="true" />
         </service>
         <service
             android:name=".service.MultiTimerSlot4Service"
@@ -143,6 +179,9 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="timer_and_stopwatch" />
+            <meta-data
+                android:name="com.samsung.android.support.ongoing_activity"
+                android:value="true" />
         </service>
         <service
             android:name=".service.MultiTimerSlot5Service"
@@ -151,6 +190,9 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="timer_and_stopwatch" />
+            <meta-data
+                android:name="com.samsung.android.support.ongoing_activity"
+                android:value="true" />
         </service>
         <service
             android:name=".service.MultiTimerSlot6Service"
@@ -159,6 +201,9 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="timer_and_stopwatch" />
+            <meta-data
+                android:name="com.samsung.android.support.ongoing_activity"
+                android:value="true" />
         </service>
         <service
             android:name=".service.MultiTimerSlot7Service"
@@ -167,6 +212,9 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="timer_and_stopwatch" />
+            <meta-data
+                android:name="com.samsung.android.support.ongoing_activity"
+                android:value="true" />
         </service>
 
         <receiver
@@ -258,6 +306,9 @@
                 <action android:name="android.intent.action.LOCALE_CHANGED" />
                 <action android:name="android.intent.action.TIME_SET" />
                 <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                <action android:name="android.intent.action.DATE_CHANGED" />
+                <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
+                <action android:name="com.lucid.alarm.widget.CLOCK_TICK" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"

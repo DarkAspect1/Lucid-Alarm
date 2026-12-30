@@ -3,6 +3,13 @@
     <string name="app_name">Lucid</string>
     <string name="now_bar_timer_icon_desc">Timer</string>
     <string name="now_bar_stopwatch_icon_desc">Stopwatch</string>
+    <string name="now_bar_paused_chip">Paused</string>
+    <string name="live_notif_status_title_blocked">Live Notifications Disabled</string>
+    <string name="live_notif_status_title_battery">Background Battery Restriction</string>
+    <string name="live_notif_status_desc_blocked">Enable Live Notifications and notification permissions so active timers and stopwatches appear in the Now Bar and status bar chip.</string>
+    <string name="live_notif_status_desc_battery">Allow unrestricted background battery usage so timers and stopwatches can start reliably from home screen widgets.</string>
+    <string name="live_notif_status_btn_enable">Enable Live Notifications</string>
+    <string name="live_notif_status_btn_battery">Allow Background Activity</string>
     <string name="now_bar_channel_timer">Timer</string>
     <string name="now_bar_channel_stopwatch">Stopwatch</string>
     <string name="now_bar_channel_description">Ongoing timer countdown</string>

@@ -1,5 +1,6 @@
 package com.lucid.alarm.widget
 
+import android.app.AlarmManager
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
@@ -21,19 +22,42 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 
 class ClockWidgetProvider : AppWidgetProvider() {
 
+    override fun onEnabled(context: Context) {
+        super.onEnabled(context)
+        ClockWidgetUpdater.scheduleTickIfNeeded(context)
+    }
+
+    override fun onDisabled(context: Context) {
+        super.onDisabled(context)
+        ClockWidgetUpdater.cancelTick(context)
+    }
+
+    override fun onRestored(context: Context, oldWidgetIds: IntArray?, newWidgetIds: IntArray?) {
+        super.onRestored(context, oldWidgetIds, newWidgetIds)
+        ClockWidgetUpdater.updateAllClockWidgets(context, forceRender = true)
+    }
+
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
-            ClockWidgetUpdater.ACTION_CLOCK_TICK,
+            ClockWidgetUpdater.ACTION_CLOCK_TICK -> {
+                ClockWidgetUpdater.updateAllClockWidgets(context, forceRender = false)
+                return
+            }
+            Intent.ACTION_TIME_TICK,
+            Intent.ACTION_SCREEN_ON,
+            Intent.ACTION_USER_PRESENT,
+            Intent.ACTION_DATE_CHANGED,
             Intent.ACTION_CONFIGURATION_CHANGED,
             Intent.ACTION_LOCALE_CHANGED,
             Intent.ACTION_TIME_CHANGED,
-            Intent.ACTION_TIMEZONE_CHANGED -> {
-                ClockWidgetUpdater.updateAllClockWidgets(context)
+            Intent.ACTION_TIMEZONE_CHANGED,
+            "android.intent.action.TIME_SET",
+            AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED -> {
+                ClockWidgetUpdater.updateAllClockWidgets(context, forceRender = true)
                 return
             }
         }
@@ -48,6 +72,7 @@ class ClockWidgetProvider : AppWidgetProvider() {
         for (appWidgetId in appWidgetIds) {
             updateAppWidget(context, appWidgetManager, appWidgetId)
         }
+        ClockWidgetUpdater.scheduleTickIfNeeded(context)
     }
 
     override fun onAppWidgetOptionsChanged(
@@ -57,12 +82,14 @@ class ClockWidgetProvider : AppWidgetProvider() {
         newOptions: Bundle
     ) {
         updateAppWidget(context, appWidgetManager, appWidgetId, newOptions)
+        ClockWidgetUpdater.scheduleTickIfNeeded(context)
     }
 
     override fun onDeleted(context: Context, appWidgetIds: IntArray) {
         for (appWidgetId in appWidgetIds) {
             ClockWidgetConfig.delete(context, appWidgetId)
         }
+        ClockWidgetUpdater.scheduleTickIfNeeded(context)
     }
 
     companion object {
@@ -77,12 +104,18 @@ class ClockWidgetProvider : AppWidgetProvider() {
             runCatching {
                 val config = ClockWidgetConfig.load(context, appWidgetId)
                 val settings = SettingsDataStore(context.applicationContext)
-                val is24Hour = runCatching {
-                    runBlocking { settings.timeFormatFlow.first().is24Hour }
-                }.getOrDefault(false)
-                val removeLeadingZero = runCatching {
-                    runBlocking { settings.removeLeadingZeroFlow.first() }
-                }.getOrDefault(true)
+                val clockPrefs = runCatching {
+                    runBlocking { settings.currentClockWidgetPreferences() }
+                }.getOrElse {
+                    SettingsDataStore.ClockWidgetPreferences(
+                        is24Hour = false,
+                        removeLeadingZero = true,
+                        appFontStyle = AppFontStyle.SYSTEM_DEFAULT,
+                        appCustomFontPath = ""
+                    )
+                }
+                val is24Hour = clockPrefs.is24Hour
+                val removeLeadingZero = clockPrefs.removeLeadingZero
 
                 val layoutRes = when (config.style) {
                     ClockStyle.STYLE_1 -> R.layout.widget_clock_style1
@@ -108,8 +141,8 @@ class ClockWidgetProvider : AppWidgetProvider() {
                 views.setOnClickPendingIntent(R.id.clock_widget_root, settingsPi)
 
                 val clockTypeface = resolveClockTypeface(context, config)
-                val appTypeface = resolveAppTypeface(context, settings)
-                val dateTypeface = resolveDateTypeface(context, config, settings)
+                val appTypeface = resolveAppTypeface(clockPrefs.appFontStyle, clockPrefs.appCustomFontPath)
+                val dateTypeface = resolveDateTypeface(context, config, appTypeface)
 
                 val options = optionsOverride ?: runCatching { appWidgetManager.getAppWidgetOptions(appWidgetId) }.getOrNull()
                 val (widthDp, heightDp) = getWidgetSizeDp(context, options)
@@ -225,7 +258,7 @@ class ClockWidgetProvider : AppWidgetProvider() {
             }
         }
 
-        fun resolveDateTypeface(context: Context, config: ClockWidgetConfig, settings: SettingsDataStore): Typeface {
+        fun resolveDateTypeface(context: Context, config: ClockWidgetConfig, appTypeface: Typeface): Typeface {
             if (config.dateFontPreset == ClockFontPreset.CUSTOM_FILE && config.dateCustomFontPath.isNotBlank()) {
                 val file = File(config.dateCustomFontPath)
                 if (file.exists()) {
@@ -234,18 +267,16 @@ class ClockWidgetProvider : AppWidgetProvider() {
                 }
             }
             return when (config.dateFontPreset) {
-                ClockFontPreset.SYSTEM_DEFAULT -> resolveAppTypeface(context, settings)
+                ClockFontPreset.SYSTEM_DEFAULT -> appTypeface
                 ClockFontPreset.SANS_SERIF -> Typeface.create("sans-serif-condensed", Typeface.NORMAL)
                 ClockFontPreset.SERIF -> Typeface.create("serif", Typeface.NORMAL)
                 ClockFontPreset.HEAVY_BOLD -> Typeface.create("sans-serif-black", Typeface.BOLD)
                 ClockFontPreset.MONOSPACE -> Typeface.create("monospace", Typeface.NORMAL)
-                ClockFontPreset.CUSTOM_FILE -> resolveAppTypeface(context, settings)
+                ClockFontPreset.CUSTOM_FILE -> appTypeface
             }
         }
 
-        fun resolveAppTypeface(context: Context, settings: SettingsDataStore): Typeface {
-            val style = runCatching { runBlocking { settings.appFontStyleFlow.first() } }.getOrDefault(AppFontStyle.SYSTEM_DEFAULT)
-            val customPath = runCatching { runBlocking { settings.appCustomFontPathFlow.first() } }.getOrDefault("")
+        fun resolveAppTypeface(style: AppFontStyle, customPath: String): Typeface {
             return when (style) {
                 AppFontStyle.SYSTEM_DEFAULT -> Typeface.DEFAULT
                 AppFontStyle.SERIF -> Typeface.create("serif", Typeface.NORMAL)

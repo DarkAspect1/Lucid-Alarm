@@ -62,16 +62,20 @@ class NextAlarmRemoteViewsFactory(
 
         val now = System.currentTimeMillis()
         val sortedAlarms = allAlarms
-            .filter { it.isEnabled }
+            .filter { it.isEnabled || it.skipUntilEpochMillis > now }
             .map { alarm ->
-                val nextTrigger = AlarmScheduler.calculateTriggerTimeMillisStatic(
-                    hour24 = alarm.hour,
-                    minute = alarm.minute,
-                    daysOfWeek = alarm.daysOfWeek,
-                    weekInterval = alarm.weekInterval,
-                    anchorWeekStartEpochDay = alarm.anchorWeekStartEpochDay,
-                    afterMillis = now
-                )
+                val nextTrigger = if (!alarm.isEnabled && alarm.skipUntilEpochMillis > now) {
+                    alarm.skipUntilEpochMillis
+                } else {
+                    AlarmScheduler.calculateTriggerTimeMillisStatic(
+                        hour24 = alarm.hour,
+                        minute = alarm.minute,
+                        daysOfWeek = alarm.daysOfWeek,
+                        weekInterval = alarm.weekInterval,
+                        anchorWeekStartEpochDay = alarm.anchorWeekStartEpochDay,
+                        afterMillis = now
+                    )
+                }
                 alarm to nextTrigger
             }
             .sortedBy { it.second }
@@ -107,13 +111,15 @@ class NextAlarmRemoteViewsFactory(
         val mutedColor = WidgetThemeHelper.mutedTextColor(isDark)
 
         val alarm = otherAlarms[position]
+        val now = System.currentTimeMillis()
+        val isScheduled = alarm.isEnabled || alarm.skipUntilEpochMillis > now
         val timeFormatted = formatTime(localizedContext, alarm.hour, alarm.minute, is24Hour, removeLeadingZero)
         views.setTextViewText(R.id.alarm_row_time, timeFormatted)
-        views.setTextColor(R.id.alarm_row_time, if (alarm.isEnabled) primaryColor else mutedColor)
+        views.setTextColor(R.id.alarm_row_time, if (isScheduled) primaryColor else mutedColor)
 
-        val now = System.currentTimeMillis()
-        val triggerMillis = if (alarm.isEnabled) {
-            AlarmScheduler.calculateTriggerTimeMillisStatic(
+        val triggerMillis = when {
+            !alarm.isEnabled && alarm.skipUntilEpochMillis > now -> alarm.skipUntilEpochMillis
+            alarm.isEnabled -> AlarmScheduler.calculateTriggerTimeMillisStatic(
                 hour24 = alarm.hour,
                 minute = alarm.minute,
                 daysOfWeek = alarm.daysOfWeek,
@@ -121,18 +127,17 @@ class NextAlarmRemoteViewsFactory(
                 anchorWeekStartEpochDay = alarm.anchorWeekStartEpochDay,
                 afterMillis = now
             )
-        } else {
-            0L
+            else -> 0L
         }
 
-        val countdownText = if (alarm.isEnabled && triggerMillis > now) {
+        val countdownText = if (isScheduled && triggerMillis > now) {
             val diff = triggerMillis - now
             localizedContext.getString(R.string.widget_rings_in, TimeLeftFormatter.humanized(localizedContext, diff))
         } else {
             localizedContext.getString(R.string.setting_off)
         }
         views.setTextViewText(R.id.alarm_row_countdown, countdownText)
-        views.setTextColor(R.id.alarm_row_countdown, if (alarm.isEnabled) secondaryColor else mutedColor)
+        views.setTextColor(R.id.alarm_row_countdown, if (isScheduled) secondaryColor else mutedColor)
 
         val daysText = formatDays(localizedContext, alarm.daysOfWeek, isRtl)
         val labelPrefix = if (alarm.label.isNotBlank()) "${alarm.label} • " else ""

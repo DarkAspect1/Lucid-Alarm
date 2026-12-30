@@ -151,18 +151,22 @@ fun TimerScreen(
         mutableIntStateOf(initSec)
     }
 
-    LaunchedEffect(isRunning, timerState.endRealtime, initialTime) {
-        if (isRunning && timerState.endRealtime > 0L) {
+    LaunchedEffect(isRunning, isRinging, timerState.endRealtime, initialTime) {
+        if (isRinging) {
+            dialSecondsLeft = 0
+        } else if (isRunning && timerState.endRealtime > 0L) {
             while (isActive) {
                 val rem = (timerState.endRealtime - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
-                dialSecondsLeft = ((rem + 999L) / 1000L).coerceIn(0L, initialTime.toLong()).toInt()
+                val sec = ((rem + 999L) / 1000L).coerceIn(0L, initialTime.toLong()).toInt()
+                dialSecondsLeft = sec
+                if (rem <= 0L) break
                 delay(100)
             }
         } else {
-            dialSecondsLeft = timerState.secondsLeft
+            dialSecondsLeft = timerState.secondsLeft.coerceAtLeast(0)
         }
     }
-    val timeLeft = dialSecondsLeft
+    val timeLeft = if (isRinging) 0 else dialSecondsLeft.coerceAtLeast(0)
     val counting = isRunning || timeLeft > 0 || isRinging
 
     LaunchedEffect(counting) {

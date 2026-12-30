@@ -21,6 +21,7 @@ import com.lucid.alarm.data.prefs.AlarmVibrationPolicy
 import com.lucid.alarm.data.prefs.SettingsDataStore
 import com.lucid.alarm.service.AlarmAudioService
 import com.lucid.alarm.ui.formatNotificationTime
+import com.lucid.alarm.widget.WidgetUpdater
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -56,7 +57,23 @@ class AlarmReceiver : BroadcastReceiver() {
                 vibrate = vibrate,
                 vibePreset = vibePreset,
                 snoozeCount = snoozeCount,
-                snoozeLimit = snoozeLimit
+                snoozeLimit = snoozeLimit,
+                isReactivation = false
+            )
+
+            ACTION_REACTIVATE_ALARM -> handleFireAlarm(
+                context = context,
+                alarmId = alarmId,
+                label = label,
+                hour = hour,
+                minute = minute,
+                volumeLevel = volumeLevel,
+                ringtoneUri = ringtoneUri,
+                vibrate = vibrate,
+                vibePreset = vibePreset,
+                snoozeCount = snoozeCount,
+                snoozeLimit = snoozeLimit,
+                isReactivation = true
             )
 
             ACTION_UPCOMING_ALARM -> postUpcomingAlarmNotification(
@@ -88,7 +105,8 @@ class AlarmReceiver : BroadcastReceiver() {
         vibrate: Boolean,
         vibePreset: String?,
         snoozeCount: Int,
-        snoozeLimit: Int
+        snoozeLimit: Int,
+        isReactivation: Boolean = false
     ) {
         val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
         val wakeLock = powerManager.newWakeLock(
@@ -101,15 +119,34 @@ class AlarmReceiver : BroadcastReceiver() {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         scope.launch {
             try {
+                val db = AppDatabase.getDatabase(context)
+                val alarmDao = db.alarmDao()
+                val dbAlarm = if (alarmId != -1) alarmDao.getAlarmById(alarmId) else null
+
+                if (isReactivation) {
+                    if (dbAlarm == null || dbAlarm.isTrashed || dbAlarm.skipUntilEpochMillis <= 0L) {
+                        return@launch
+                    }
+                }
+
                 val notificationManager =
                     context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                 notificationManager.cancel(UPCOMING_NOTIFICATION_BASE_ID + alarmId)
+
+                val effectiveLabel = dbAlarm?.label ?: label
+                val effectiveHour = dbAlarm?.hour ?: hour
+                val effectiveMinute = dbAlarm?.minute ?: minute
+                val effectiveVolume = dbAlarm?.volumeLevel ?: volumeLevel
+                val effectiveRingtone = dbAlarm?.soundUri ?: ringtoneUri
+                val rawVibrate = dbAlarm?.vibrationEnabled ?: vibrate
+                val rawPreset = dbAlarm?.vibrationPattern ?: vibePreset
+                val effectiveSnoozeLimit = dbAlarm?.snoozeLimit ?: snoozeLimit
 
                 val settings = SettingsDataStore(context)
                 val is24Hour = settings.timeFormatFlow.first().is24Hour
                 val vibePolicy = settings.alarmVibrationPolicyFlow.first()
                 val (effectiveVibrate, effectivePreset) = if (vibePolicy == AlarmVibrationPolicy.PER_ALARM) {
-                    Pair(vibrate, vibePreset?.ifBlank { null } ?: settings.alarmVibrationPresetFlow.first().name)
+                    Pair(rawVibrate, rawPreset?.ifBlank { null } ?: settings.alarmVibrationPresetFlow.first().name)
                 } else {
                     val globalAlarmVibe = settings.alarmVibrationEnabledFlow.first()
                     Pair(globalAlarmVibe, settings.alarmVibrationPresetFlow.first().name)
@@ -117,15 +154,15 @@ class AlarmReceiver : BroadcastReceiver() {
                 val serviceIntent = Intent(context, AlarmAudioService::class.java).apply {
                     this.action = AlarmAudioService.ACTION_START_ALARM
                     putExtra(EXTRA_ALARM_ID, alarmId)
-                    putExtra(EXTRA_ALARM_LABEL, label)
-                    putExtra(EXTRA_ALARM_HOUR, hour)
-                    putExtra(EXTRA_ALARM_MINUTE, minute)
-                    putExtra(EXTRA_ALARM_VOLUME, volumeLevel)
-                    putExtra(EXTRA_RINGTONE_URI, ringtoneUri)
+                    putExtra(EXTRA_ALARM_LABEL, effectiveLabel)
+                    putExtra(EXTRA_ALARM_HOUR, effectiveHour)
+                    putExtra(EXTRA_ALARM_MINUTE, effectiveMinute)
+                    putExtra(EXTRA_ALARM_VOLUME, effectiveVolume)
+                    putExtra(EXTRA_RINGTONE_URI, effectiveRingtone)
                     putExtra(EXTRA_VIBRATE, effectiveVibrate)
                     putExtra(EXTRA_VIBE_PRESET, effectivePreset)
                     putExtra(EXTRA_SNOOZE_COUNT, snoozeCount)
-                    putExtra(EXTRA_SNOOZE_LIMIT, snoozeLimit)
+                    putExtra(EXTRA_SNOOZE_LIMIT, effectiveSnoozeLimit)
                     putExtra(EXTRA_ALARM_IS_24_HOUR, is24Hour)
                 }
 
@@ -136,29 +173,30 @@ class AlarmReceiver : BroadcastReceiver() {
                     postRingingFallbackNotification(context, serviceIntent)
                 }
 
-                if (alarmId != -1) {
-                    val db = AppDatabase.getDatabase(context)
-                    val alarmDao = db.alarmDao()
-                    val alarm = alarmDao.getAlarmById(alarmId)
-                    if (alarm != null) {
-                        val scheduler = AlarmScheduler(context)
-                        if (alarm.daysOfWeek.isEmpty()) {
-                            alarmDao.update(alarm.copy(isEnabled = false, skipUntilEpochMillis = 0L))
-                            scheduler.cancelAlarm(alarmId)
+                if (dbAlarm != null) {
+                    val scheduler = AlarmScheduler(context)
+                    if (dbAlarm.daysOfWeek.isEmpty()) {
+                        alarmDao.update(dbAlarm.copy(isEnabled = false, skipUntilEpochMillis = 0L))
+                        scheduler.cancelAlarm(alarmId)
+                    } else {
+                        val firedTarget = if (isReactivation && dbAlarm.skipUntilEpochMillis > 0L) {
+                            dbAlarm.skipUntilEpochMillis
                         } else {
-                            val updated = if (alarm.skipUntilEpochMillis > 0L) {
-                                alarm.copy(isEnabled = true, skipUntilEpochMillis = 0L)
-                            } else {
-                                alarm
-                            }
-                            if (updated != alarm) {
-                                alarmDao.update(updated)
-                            }
-                            val settings = SettingsDataStore(context)
-                            val leadMinutes = effectiveUpcomingLead(updated, settings)
-                            scheduler.scheduleAlarm(updated, leadMinutes)
+                            System.currentTimeMillis()
                         }
+                        val updated = if (!dbAlarm.isEnabled || dbAlarm.skipUntilEpochMillis > 0L) {
+                            dbAlarm.copy(isEnabled = true, skipUntilEpochMillis = 0L)
+                        } else {
+                            dbAlarm
+                        }
+                        if (updated != dbAlarm) {
+                            alarmDao.update(updated)
+                        }
+                        val leadMinutes = effectiveUpcomingLead(updated, settings)
+                        val afterMillis = maxOf(System.currentTimeMillis(), firedTarget) + 60_000L
+                        scheduler.scheduleAlarmAfter(updated, leadMinutes, afterMillis)
                     }
+                    WidgetUpdater.updateNextAlarmWidgets(context)
                 }
             } finally {
                 pendingResult.finish()
@@ -290,7 +328,8 @@ class AlarmReceiver : BroadcastReceiver() {
                 if (alarm.daysOfWeek.isEmpty()) {
                     alarmDao.update(alarm.copy(isEnabled = false, skipUntilEpochMillis = 0L))
                 } else {
-                    val updated = if (alarm.skipUntilEpochMillis > 0L) {
+                    val skippedAt = alarm.skipUntilEpochMillis
+                    val updated = if (skippedAt > 0L) {
                         alarm.copy(isEnabled = true, skipUntilEpochMillis = 0L)
                     } else {
                         alarm
@@ -300,8 +339,14 @@ class AlarmReceiver : BroadcastReceiver() {
                     }
                     val settings = SettingsDataStore(context)
                     val leadMinutes = effectiveUpcomingLead(updated, settings)
-                    scheduler.scheduleAlarm(updated, leadMinutes)
+                    val afterMillis = if (skippedAt > 0L) {
+                        maxOf(System.currentTimeMillis(), skippedAt) + 60_000L
+                    } else {
+                        System.currentTimeMillis() + 60_000L
+                    }
+                    scheduler.scheduleAlarmAfter(updated, leadMinutes, afterMillis)
                 }
+                WidgetUpdater.updateNextAlarmWidgets(context)
             } finally {
                 pendingResult.finish()
             }
@@ -473,6 +518,7 @@ class AlarmReceiver : BroadcastReceiver() {
         private const val TAG = "AlarmReceiver"
 
         const val ACTION_FIRE_ALARM = "com.lucid.alarm.ACTION_FIRE_ALARM"
+        const val ACTION_REACTIVATE_ALARM = "com.lucid.alarm.ACTION_REACTIVATE_ALARM"
         const val ACTION_UPCOMING_ALARM = "com.lucid.alarm.ACTION_UPCOMING_ALARM"
         const val ACTION_DISMISS_UPCOMING = "com.lucid.alarm.ACTION_DISMISS_UPCOMING"
         const val ACTION_AWAKE_STAGE1 = "com.lucid.alarm.ACTION_AWAKE_STAGE1"

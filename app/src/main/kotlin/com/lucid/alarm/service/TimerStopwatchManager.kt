@@ -72,19 +72,30 @@ object TimerStopwatchManager {
     private val _activeTimersLive = MutableStateFlow<Map<Long, ActiveTimerLiveState>>(emptyMap())
     val activeTimersLive: StateFlow<Map<Long, ActiveTimerLiveState>> = _activeTimersLive.asStateFlow()
 
-    fun markTimerRinging(timerId: Long) {
+    @Volatile
+    var timerNotificationDismissedByUser: Boolean = false
+
+    @Volatile
+    var stopwatchNotificationDismissedByUser: Boolean = false
+
+    fun markTimerRinging(
+        timerId: Long = _timer.value.timerId,
+        totalSeconds: Int = _timer.value.totalSeconds,
+        label: String = _timer.value.label
+    ) {
         _ringingTimerIds.update { it + timerId }
         val current = _timer.value
-        if (current.timerId == timerId || current.timerId == 0L) {
-            _timer.value = current.copy(
-                running = false,
-                secondsLeft = 0,
-                endRealtime = 0L,
-                finished = true,
-                ringing = true,
-                timerId = timerId
-            )
-        }
+        _timer.value = current.copy(
+            running = false,
+            totalSeconds = if (totalSeconds > 0) totalSeconds else current.totalSeconds,
+            secondsLeft = 0,
+            endRealtime = 0L,
+            finished = true,
+            ringing = true,
+            timerId = timerId,
+            label = if (label.isNotBlank() || current.timerId != timerId) label else current.label,
+            endTimestamp = 0L
+        )
         notifyTimerWidgets()
     }
 
@@ -133,22 +144,10 @@ object TimerStopwatchManager {
         notifyTimerWidgets()
     }
 
-    fun markTimerRinging() {
-        val current = _timer.value
-        _timer.value = current.copy(
-            running = false,
-            secondsLeft = 0,
-            endRealtime = 0L,
-            finished = true,
-            ringing = true,
-            endTimestamp = 0L
-        )
-        notifyTimerWidgets()
-    }
-
     fun updateTimerSecondsLeft(secondsLeft: Int) {
-        if (_timer.value.secondsLeft == secondsLeft) return
-        _timer.value = _timer.value.copy(secondsLeft = secondsLeft)
+        val safe = secondsLeft.coerceAtLeast(0)
+        if (_timer.value.secondsLeft == safe) return
+        _timer.value = _timer.value.copy(secondsLeft = safe)
     }
 
     fun setStopwatch(

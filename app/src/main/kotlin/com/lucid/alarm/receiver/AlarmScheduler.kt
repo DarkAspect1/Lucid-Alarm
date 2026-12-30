@@ -80,7 +80,16 @@ class AlarmScheduler(private val context: Context) {
     }
 
     fun scheduleAlarm(alarm: AlarmEntity, upcomingLeadMinutes: Int = 0) {
-        val isSkipped = !alarm.isEnabled && alarm.skipUntilEpochMillis > System.currentTimeMillis()
+        scheduleAlarmAfter(alarm, upcomingLeadMinutes, System.currentTimeMillis())
+    }
+
+    fun scheduleAlarmAfter(
+        alarm: AlarmEntity,
+        upcomingLeadMinutes: Int = 0,
+        afterMillis: Long = System.currentTimeMillis()
+    ) {
+        val now = System.currentTimeMillis()
+        val isSkipped = !alarm.isEnabled && alarm.skipUntilEpochMillis > now
         if (!alarm.isEnabled && !isSkipped) {
             cancelAlarm(alarm.id)
             return
@@ -88,23 +97,33 @@ class AlarmScheduler(private val context: Context) {
 
         runCatching {
             val triggerAtMillis = if (isSkipped) {
+                cancelPendingIntent(alarm.id * 10 + OFFSET_RING, AlarmReceiver.ACTION_FIRE_ALARM)
+                cancelPendingIntent(alarm.id * 10 + OFFSET_RING_SHOW)
+                setAlarmClockExact(
+                    requestCode = reactivateRequestCode(alarm.id),
+                    showRequestCode = reactivateShowRequestCode(alarm.id),
+                    pendingIntent = buildReactivatePendingIntent(alarm),
+                    triggerAtMillis = alarm.skipUntilEpochMillis
+                )
                 alarm.skipUntilEpochMillis
             } else {
-                calculateTriggerTimeMillis(
+                cancelReactivation(alarm.id)
+                val nextTrigger = calculateTriggerTimeMillisStatic(
                     hour24 = alarm.hour,
                     minute = alarm.minute,
                     daysOfWeek = alarm.daysOfWeek,
                     weekInterval = alarm.weekInterval,
-                    anchorWeekStartEpochDay = alarm.anchorWeekStartEpochDay
+                    anchorWeekStartEpochDay = alarm.anchorWeekStartEpochDay,
+                    afterMillis = afterMillis
                 )
+                setAlarmClockExact(
+                    requestCode = alarm.id * 10 + OFFSET_RING,
+                    showRequestCode = alarm.id * 10 + OFFSET_RING_SHOW,
+                    pendingIntent = buildRingPendingIntent(alarm),
+                    triggerAtMillis = nextTrigger
+                )
+                nextTrigger
             }
-
-            setAlarmClockExact(
-                requestCode = alarm.id * 10 + OFFSET_RING,
-                showRequestCode = alarm.id * 10 + OFFSET_RING_SHOW,
-                pendingIntent = buildRingPendingIntent(alarm),
-                triggerAtMillis = triggerAtMillis
-            )
 
             if (upcomingLeadMinutes > 0) {
                 scheduleUpcoming(alarm, triggerAtMillis, upcomingLeadMinutes)
@@ -237,9 +256,15 @@ class AlarmScheduler(private val context: Context) {
     fun cancelAlarm(alarmId: Int) {
         cancelPendingIntent(alarmId * 10 + OFFSET_RING, AlarmReceiver.ACTION_FIRE_ALARM)
         cancelPendingIntent(alarmId * 10 + OFFSET_RING_SHOW)
+        cancelReactivation(alarmId)
         cancelUpcoming(alarmId)
         cancelAllAuxiliaryTimers(alarmId)
         WidgetUpdater.updateNextAlarmWidgets(context)
+    }
+
+    fun cancelReactivation(alarmId: Int) {
+        cancelPendingIntent(reactivateRequestCode(alarmId), AlarmReceiver.ACTION_REACTIVATE_ALARM)
+        cancelPendingIntent(reactivateShowRequestCode(alarmId))
     }
 
     fun cancelAllAuxiliaryTimers(alarmId: Int) {
@@ -323,6 +348,28 @@ class AlarmScheduler(private val context: Context) {
         )
     }
 
+    private fun buildReactivatePendingIntent(alarm: AlarmEntity): PendingIntent {
+        val intent = Intent(context, AlarmReceiver::class.java).apply {
+            action = AlarmReceiver.ACTION_REACTIVATE_ALARM
+            putExtra(AlarmReceiver.EXTRA_ALARM_ID, alarm.id)
+            putExtra(AlarmReceiver.EXTRA_ALARM_LABEL, alarm.label)
+            putExtra(AlarmReceiver.EXTRA_ALARM_HOUR, alarm.hour)
+            putExtra(AlarmReceiver.EXTRA_ALARM_MINUTE, alarm.minute)
+            putExtra(AlarmReceiver.EXTRA_ALARM_VOLUME, alarm.volumeLevel)
+            putExtra(AlarmReceiver.EXTRA_RINGTONE_URI, alarm.soundUri)
+            putExtra(AlarmReceiver.EXTRA_VIBRATE, alarm.vibrationEnabled)
+            putExtra(AlarmReceiver.EXTRA_VIBE_PRESET, alarm.vibrationPattern)
+            putExtra(AlarmReceiver.EXTRA_SNOOZE_COUNT, 0)
+            putExtra(AlarmReceiver.EXTRA_SNOOZE_LIMIT, alarm.snoozeLimit)
+        }
+        return PendingIntent.getBroadcast(
+            context,
+            reactivateRequestCode(alarm.id),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
     private fun buildSnoozePendingIntent(alarm: AlarmEntity, snoozeCount: Int): PendingIntent {
         val intent = Intent(context, AlarmReceiver::class.java).apply {
             action = AlarmReceiver.ACTION_FIRE_ALARM
@@ -400,12 +447,16 @@ class AlarmScheduler(private val context: Context) {
         const val OFFSET_AWAKE_TIMEOUT = 5
         const val OFFSET_RING_SHOW = 6
         const val OFFSET_SNOOZE_SHOW = 7
+        private const val REACTIVATE_REQUEST_BASE = 300_000
+        private const val REACTIVATE_SHOW_REQUEST_BASE = 400_000
 
         fun ringRequestCode(alarmId: Int): Int = alarmId * 10 + OFFSET_RING
         fun snoozeRequestCode(alarmId: Int): Int = alarmId * 10 + OFFSET_SNOOZE
         fun upcomingRequestCode(alarmId: Int): Int = alarmId * 10 + OFFSET_UPCOMING
         fun awakeDelayRequestCode(alarmId: Int): Int = alarmId * 10 + OFFSET_AWAKE_DELAY
         fun awakeTimeoutRequestCode(alarmId: Int): Int = alarmId * 10 + OFFSET_AWAKE_TIMEOUT
+        fun reactivateRequestCode(alarmId: Int): Int = REACTIVATE_REQUEST_BASE + alarmId
+        fun reactivateShowRequestCode(alarmId: Int): Int = REACTIVATE_SHOW_REQUEST_BASE + alarmId
 
         @JvmStatic
         fun calculateTriggerTimeMillisStatic(

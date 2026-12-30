@@ -90,16 +90,20 @@ class NextAlarmWidgetProvider : AppWidgetProvider() {
 
         val now = System.currentTimeMillis()
         val sortedAlarms = allAlarms
-            .filter { it.isEnabled }
+            .filter { it.isEnabled || it.skipUntilEpochMillis > now }
             .map { alarm ->
-                val nextTrigger = AlarmScheduler.calculateTriggerTimeMillisStatic(
-                    hour24 = alarm.hour,
-                    minute = alarm.minute,
-                    daysOfWeek = alarm.daysOfWeek,
-                    weekInterval = alarm.weekInterval,
-                    anchorWeekStartEpochDay = alarm.anchorWeekStartEpochDay,
-                    afterMillis = now
-                )
+                val nextTrigger = if (!alarm.isEnabled && alarm.skipUntilEpochMillis > now) {
+                    alarm.skipUntilEpochMillis
+                } else {
+                    AlarmScheduler.calculateTriggerTimeMillisStatic(
+                        hour24 = alarm.hour,
+                        minute = alarm.minute,
+                        daysOfWeek = alarm.daysOfWeek,
+                        weekInterval = alarm.weekInterval,
+                        anchorWeekStartEpochDay = alarm.anchorWeekStartEpochDay,
+                        afterMillis = now
+                    )
+                }
                 alarm to nextTrigger
             }
             .sortedBy { it.second }
@@ -112,15 +116,19 @@ class NextAlarmWidgetProvider : AppWidgetProvider() {
         val selectedIndex = if (totalAlarms > 0) Math.floorMod(cycleIndex, totalAlarms) else 0
 
         val currentAlarm = sortedAlarms.getOrNull(selectedIndex)
-        val currentTrigger = if (currentAlarm != null && currentAlarm.isEnabled) {
-            AlarmScheduler.calculateTriggerTimeMillisStatic(
-                hour24 = currentAlarm.hour,
-                minute = currentAlarm.minute,
-                daysOfWeek = currentAlarm.daysOfWeek,
-                weekInterval = currentAlarm.weekInterval,
-                anchorWeekStartEpochDay = currentAlarm.anchorWeekStartEpochDay,
-                afterMillis = now
-            )
+        val currentTrigger = if (currentAlarm != null) {
+            when {
+                !currentAlarm.isEnabled && currentAlarm.skipUntilEpochMillis > now -> currentAlarm.skipUntilEpochMillis
+                currentAlarm.isEnabled -> AlarmScheduler.calculateTriggerTimeMillisStatic(
+                    hour24 = currentAlarm.hour,
+                    minute = currentAlarm.minute,
+                    daysOfWeek = currentAlarm.daysOfWeek,
+                    weekInterval = currentAlarm.weekInterval,
+                    anchorWeekStartEpochDay = currentAlarm.anchorWeekStartEpochDay,
+                    afterMillis = now
+                )
+                else -> 0L
+            }
         } else {
             0L
         }
@@ -205,12 +213,14 @@ class NextAlarmWidgetProvider : AppWidgetProvider() {
             return views
         }
 
+        val now = System.currentTimeMillis()
+        val isScheduled = alarm.isEnabled || alarm.skipUntilEpochMillis > now
         val timeFormatted = formatTime(localizedContext, alarm.hour, alarm.minute, is24Hour, removeLeadingZero)
         views.setTextViewText(R.id.alarm_time, timeFormatted)
-        views.setTextColor(R.id.alarm_time, if (alarm.isEnabled) primaryColor else mutedColor)
+        views.setTextColor(R.id.alarm_time, if (isScheduled) primaryColor else mutedColor)
 
-        val countdownText = if (alarm.isEnabled && triggerMillis > System.currentTimeMillis()) {
-            val diff = triggerMillis - System.currentTimeMillis()
+        val countdownText = if (isScheduled && triggerMillis > now) {
+            val diff = triggerMillis - now
             localizedContext.getString(R.string.widget_rings_in, TimeLeftFormatter.humanized(localizedContext, diff))
         } else {
             localizedContext.getString(R.string.setting_off)

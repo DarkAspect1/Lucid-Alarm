@@ -10,6 +10,7 @@ import com.lucid.alarm.data.AlarmEntity
 import com.lucid.alarm.data.prefs.SettingsDataStore
 import com.lucid.alarm.receiver.AlarmScheduler
 import com.lucid.alarm.util.TimeLeftFormatter
+import com.lucid.alarm.widget.WidgetUpdater
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -77,7 +78,18 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
             val config = upcomingConfig()
             val now = System.currentTimeMillis()
             repository.allAlarms.first().forEach { alarm ->
-                if ((alarm.isEnabled || alarm.skipUntilEpochMillis > now) && !alarm.isTrashed) {
+                if (alarm.isTrashed) return@forEach
+                if (!alarm.isEnabled && alarm.skipUntilEpochMillis > 0L) {
+                    if (alarm.skipUntilEpochMillis > now) {
+                        scheduler.scheduleAlarm(alarm, effectiveLeadMinutes(alarm, config))
+                    } else if (alarm.daysOfWeek.isNotEmpty()) {
+                        val reactivated = alarm.copy(isEnabled = true, skipUntilEpochMillis = 0L)
+                        repository.update(reactivated)
+                        scheduler.scheduleAlarm(reactivated, effectiveLeadMinutes(reactivated, config))
+                    } else {
+                        repository.update(alarm.copy(skipUntilEpochMillis = 0L))
+                    }
+                } else if (alarm.isEnabled) {
                     scheduler.scheduleAlarm(alarm, effectiveLeadMinutes(alarm, config))
                 }
             }
@@ -158,6 +170,7 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
             repository.update(updatedAlarm)
             scheduler.cancelAllAuxiliaryTimers(alarm.id)
             scheduler.scheduleAlarm(updatedAlarm, effectiveLeadMinutes(updatedAlarm, upcomingConfig()))
+            WidgetUpdater.updateNextAlarmWidgets(appContext)
             val formatter = SimpleDateFormat("EEE, MMM d", Locale.getDefault())
             showToast(appContext.getString(R.string.alarm_will_ring_on, formatter.format(Date(o2))))
         }
@@ -288,6 +301,7 @@ class AlarmViewModel(application: Application) : AndroidViewModel(application) {
                     scheduler.cancelAlarm(id)
                 }
             }
+            WidgetUpdater.updateNextAlarmWidgets(appContext)
         }
     }
 

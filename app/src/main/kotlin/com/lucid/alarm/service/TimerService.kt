@@ -12,6 +12,8 @@ import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.drawable.Icon
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.Ringtone
 import android.media.RingtoneManager
@@ -31,7 +33,9 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.IconCompat
 import com.lucid.alarm.AlarmApplication
+import com.lucid.alarm.MainActivity
 import com.lucid.alarm.R
+import com.lucid.alarm.TimerRingingActivity
 import com.lucid.alarm.data.TimerEntity
 import com.lucid.alarm.data.TimerRepository
 import com.lucid.alarm.data.prefs.AccentColor
@@ -39,7 +43,10 @@ import com.lucid.alarm.data.prefs.SettingsDataStore
 import com.lucid.alarm.data.prefs.TimerVibrationPattern
 import com.lucid.alarm.data.prefs.TimerVibrationPolicy
 import com.lucid.alarm.data.prefs.TimerVolumePolicy
+import com.lucid.alarm.receiver.AlarmScheduler
+import com.lucid.alarm.receiver.TimerReceiver
 import com.lucid.alarm.ui.NowBarFormatting
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -55,9 +62,9 @@ class TimerService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var uiTickerJob: Job? = null
-    private var notifDispatcherJob: Job? = null
 
     private var isForeground = false
+    private var activeChannelId: String = CHANNEL_ID
     private val postedSecondaryNotifIds = mutableSetOf<Int>()
     private val timerSlotAssignments = mutableMapOf<Long, Int>()
     private val lastDisplayedSecond = mutableMapOf<Long, Long>()
@@ -72,8 +79,15 @@ class TimerService : Service() {
 
     private var mediaPlayer: MediaPlayer? = null
     private var ringtone: Ringtone? = null
+    private var audioManager: AudioManager? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
     private val vibrator: Vibrator? by lazy { resolveVibrator() }
     private var wakeLock: PowerManager.WakeLock? = null
+
+    private val scheduledAlarmTargets = ConcurrentHashMap<Long, Long>()
+    private val expirationLock = Any()
+    @Volatile
+    private var activeRingingTimerId: Long? = null
 
     @Volatile
     private var preferences = SettingsDataStore.NowBarPreferences(
@@ -84,9 +98,10 @@ class TimerService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         nowBar = NowBarNotification(this)
         settings = SettingsDataStore(applicationContext)
-        nowBar.ensureChannel(
+        activeChannelId = nowBar.ensureChannel(
             CHANNEL_ID,
             getString(R.string.now_bar_channel_timer),
             getString(R.string.now_bar_channel_description)
@@ -100,6 +115,11 @@ class TimerService : Service() {
         val action = intent?.action
         val timerId = intent?.getLongExtra(EXTRA_TIMER_ID, 0L) ?: 0L
 
+        if (action == ACTION_NOTIFICATION_DISMISSED) {
+            TimerStopwatchManager.timerNotificationDismissedByUser = true
+            return if (TimerStopwatchManager.timer.value.hasSession) START_STICKY else START_NOT_STICKY
+        }
+
         if (action == ACTION_DISMISS_TIMER) {
             dismissRinging()
             if (timerId != 0L) {
@@ -109,21 +129,35 @@ class TimerService : Service() {
         }
 
         if (action == ACTION_TIMER_EXPIRED) {
-            scope.launch { enterRinging() }
+            TimerStopwatchManager.timerNotificationDismissedByUser = false
+            val label = intent.getStringExtra(EXTRA_LABEL).orEmpty()
+            val totalSeconds = intent.getIntExtra(EXTRA_TOTAL_SECONDS, 0)
+            acquireRingingWakeLock()
+            if (!isForeground) {
+                promoteToForeground(buildRingingNotification(timerId, label, totalSeconds))
+            }
+            scope.launch { handleTimerExpiredFromAlarm(timerId, label, totalSeconds) }
             return START_STICKY
+        }
+
+        if (action == ACTION_START || action == ACTION_START_MULTI || action == ACTION_RESUME || action == ACTION_ADD_ONE_MINUTE) {
+            TimerStopwatchManager.timerNotificationDismissedByUser = false
+            if (action == ACTION_START || action == ACTION_START_MULTI) {
+                cancelMainNotification()
+            }
         }
 
         ensureForeground()
 
         when (action) {
             ACTION_START -> {
-                stopRingAudio()
+                clearPreviousRingingSession()
                 val seconds = intent.getIntExtra(EXTRA_SECONDS, 0).coerceAtLeast(0)
                 startTimer(seconds)
             }
 
             ACTION_START_MULTI -> {
-                stopRingAudio()
+                clearPreviousRingingSession()
                 val label = intent.getStringExtra(EXTRA_LABEL) ?: ""
                 val seconds = intent.getIntExtra(EXTRA_SECONDS, 0).coerceAtLeast(0)
                 val totalSeconds = intent.getIntExtra(EXTRA_TOTAL_SECONDS, seconds).coerceAtLeast(seconds)
@@ -151,6 +185,7 @@ class TimerService : Service() {
             ACTION_RESUME -> resumeTimer()
 
             ACTION_ADJUST -> {
+                TimerStopwatchManager.timerNotificationDismissedByUser = false
                 val delta = intent.getIntExtra(EXTRA_DELTA_SECONDS, 0)
                 if (TimerStopwatchManager.timer.value.ringing) {
                     extendExpiredTimer(delta)
@@ -162,9 +197,10 @@ class TimerService : Service() {
             ACTION_ADD_ONE_MINUTE -> extendExpiredTimer(60)
 
             ACTION_CANCEL -> {
-                cancelTimerAlarm()
-                stopRingAudio()
+                TimerStopwatchManager.timerNotificationDismissedByUser = false
                 val state = TimerStopwatchManager.timer.value
+                cancelTimerAlarm(state.timerId)
+                clearPreviousRingingSession()
                 lastDisplayedSecond.remove(state.timerId)
                 lastPausedPostedTimerIds.remove(state.timerId)
                 TimerStopwatchManager.setTimer(
@@ -182,7 +218,11 @@ class TimerService : Service() {
             }
 
             ACTION_SYNC_MULTI -> {
-                startLoops()
+                scope.launch {
+                    sanitizeAndSyncAfterTransition()
+                    startLoops()
+                }
+                return START_STICKY
             }
 
             else -> {
@@ -203,8 +243,8 @@ class TimerService : Service() {
 
     override fun onDestroy() {
         stopLoops()
-        cancelTimerAlarm()
-        stopRingAudio()
+        cancelAllTimerAlarms()
+        stopRingAudio(releaseWakeLock = true)
         timerSlotAssignments.clear()
         try {
             BaseMultiTimerSlotService.stopAllSlots(this)
@@ -242,9 +282,9 @@ class TimerService : Service() {
             label = "",
             endTimestamp = endTs
         )
-        scheduleTimerAlarm(end)
+        scheduleTimerAlarmFor(0L, "", safe, endTs)
 
-        promoteToForeground(buildNotification(preferences))
+        postTransitionNotification()
         startLoops()
     }
 
@@ -288,9 +328,9 @@ class TimerService : Service() {
                 )
             }
         }
-        scheduleTimerAlarm(end)
+        scheduleTimerAlarmFor(timerId, label, totalSeconds, endTs)
 
-        promoteToForeground(buildNotification(preferences))
+        postTransitionNotification()
         startLoops()
     }
 
@@ -342,16 +382,16 @@ class TimerService : Service() {
             label = label,
             endTimestamp = endTs
         )
-        if (end > 0L) {
-            scheduleTimerAlarm(end)
+        if (end > 0L && endTs > 0L) {
+            scheduleTimerAlarmFor(timerId, label, totalSeconds, endTs)
         }
-        promoteToForeground(buildNotification(preferences))
+        postTransitionNotification()
         startLoops()
     }
 
     private fun pauseTimer() {
-        cancelTimerAlarm()
         val state = TimerStopwatchManager.timer.value
+        cancelTimerAlarm(state.timerId)
         if (!state.hasSession) return
         val remaining = if (state.running) {
             ((state.endRealtime - SystemClock.elapsedRealtime()).coerceAtLeast(0L) + 999L) / 1000L
@@ -377,14 +417,17 @@ class TimerService : Service() {
                     isRunning = false,
                     isPaused = true
                 )
+                postTransitionNotification()
                 startLoops()
             }
         } else {
+            postTransitionNotification()
             startLoops()
         }
     }
 
     private fun pauseMultiTimerSession(timerId: Long) {
+        cancelTimerAlarm(timerId)
         scope.launch {
             val timer = repository.getTimerById(timerId)
             if (timer != null && timer.isRunning) {
@@ -412,6 +455,7 @@ class TimerService : Service() {
                 postedSecondaryNotifIds.remove(secNotifId)
                 pauseTimer()
             } else {
+                postTransitionNotification()
                 startLoops()
             }
         }
@@ -441,9 +485,12 @@ class TimerService : Service() {
                     isRunning = true,
                     isPaused = false
                 )
+                postTransitionNotification()
             }
+        } else {
+            postTransitionNotification()
         }
-        scheduleTimerAlarm(end)
+        scheduleTimerAlarmFor(state.timerId, state.label, state.totalSeconds, endTs)
         startLoops()
     }
 
@@ -462,7 +509,7 @@ class TimerService : Service() {
                 label = state.label,
                 endTimestamp = 0L
             )
-            cancelTimerAlarm()
+            cancelTimerAlarm(state.timerId)
             return
         }
         val currentSecondsLeft = if (state.running) {
@@ -505,17 +552,20 @@ class TimerService : Service() {
             }
         }
         if (state.running) {
-            scheduleTimerAlarm(end)
+            scheduleTimerAlarmFor(state.timerId, state.label, newTotal, endTs)
         } else {
-            cancelTimerAlarm()
+            cancelTimerAlarm(state.timerId)
         }
-        promoteToForeground(buildNotification(preferences))
+        postTransitionNotification()
         startLoops()
     }
 
     private fun extendExpiredTimer(deltaSeconds: Int) {
-        stopRingAudio()
+        stopRingAudio(releaseWakeLock = true)
+        activeRingingTimerId = null
+        sendBroadcast(Intent(ACTION_TIMER_RINGING_DISMISSED).setPackage(packageName))
         val state = TimerStopwatchManager.timer.value
+        TimerStopwatchManager.clearTimerRinging(state.timerId)
         val added = deltaSeconds.coerceAtLeast(1)
         val newLeft = if (state.ringing) added else (state.secondsLeft + added).coerceAtLeast(1)
         val newTotal = maxOf(state.totalSeconds, newLeft)
@@ -531,9 +581,21 @@ class TimerService : Service() {
             label = state.label,
             endTimestamp = endTs
         )
-        scheduleTimerAlarm(end)
+        if (state.timerId != 0L) {
+            scope.launch(Dispatchers.IO) {
+                repository.updateTimerDurationAndState(
+                    id = state.timerId,
+                    durationMillis = newTotal * 1000L,
+                    remainingMillis = newLeft * 1000L,
+                    endTimestamp = endTs,
+                    isRunning = true,
+                    isPaused = false
+                )
+            }
+        }
+        scheduleTimerAlarmFor(state.timerId, state.label, newTotal, endTs)
 
-        promoteToForeground(buildNotification(preferences))
+        postTransitionNotification()
         startLoops()
     }
 
@@ -565,14 +627,18 @@ class TimerService : Service() {
                         label = timer.label,
                         endTimestamp = endTs
                     )
-                    scheduleTimerAlarm(SystemClock.elapsedRealtime() + alignedMillis)
+                    scheduleTimerAlarmFor(timer.id, timer.label, (timer.durationMillis / 1000L).toInt(), endTs)
+                } else {
+                    scheduleTimerAlarmFor(timer.id, timer.label, (timer.durationMillis / 1000L).toInt(), endTs)
                 }
+                postTransitionNotification()
                 startLoops()
             }
         }
     }
 
     private fun cancelMultiTimerSession(timerId: Long) {
+        cancelTimerAlarm(timerId)
         scope.launch {
             val timer = repository.getTimerById(timerId)
             if (timer != null) {
@@ -598,8 +664,8 @@ class TimerService : Service() {
 
             val current = TimerStopwatchManager.timer.value
             if (current.timerId == timerId) {
-                cancelTimerAlarm()
-                stopRingAudio()
+                cancelTimerAlarm(timerId)
+                clearPreviousRingingSession()
                 TimerStopwatchManager.setTimer(
                     running = false,
                     totalSeconds = 0,
@@ -638,14 +704,11 @@ class TimerService : Service() {
 
     private fun startLoops() {
         startUiTicker()
-        startNotifDispatcher()
     }
 
     private fun stopLoops() {
         uiTickerJob?.cancel()
         uiTickerJob = null
-        notifDispatcherJob?.cancel()
-        notifDispatcherJob = null
     }
 
     private fun startUiTicker() {
@@ -656,6 +719,67 @@ class TimerService : Service() {
                 delay(200L)
             }
         }
+    }
+
+    private suspend fun sanitizeAndSyncAfterTransition() {
+        val now = System.currentTimeMillis()
+        sanitizePersistedTimers(now)
+        val runningInDb = withContext(Dispatchers.IO) { repository.getRunningOrPausedTimers() }
+        for (timer in runningInDb) {
+            if (timer.isRunning && timer.endTimestamp > now && !scheduledAlarmTargets.containsKey(timer.id)) {
+                scheduleTimerAlarmFor(
+                    timer.id,
+                    timer.label,
+                    (timer.durationMillis / 1000L).toInt(),
+                    timer.endTimestamp
+                )
+            }
+        }
+        val runningDbIds = runningInDb.filter { it.isRunning }.map { it.id }.toSet()
+        for (scheduledId in scheduledAlarmTargets.keys.toList()) {
+            if (scheduledId > 0L && scheduledId !in runningDbIds) {
+                cancelTimerAlarm(scheduledId)
+            }
+        }
+        val state = TimerStopwatchManager.timer.value
+        val anyActive = (state.hasSession && (state.running || state.secondsLeft > 0)) ||
+            runningInDb.any { it.isRunning || it.isPaused }
+        if (!anyActive && !state.ringing) {
+            shutdown()
+            return
+        }
+        postTransitionNotificationAsync()
+    }
+
+    private suspend fun sanitizePersistedTimers(now: Long = System.currentTimeMillis()): List<TimerEntity> {
+        val state = TimerStopwatchManager.timer.value
+        if (state.hasSession && state.running && state.endRealtime <= 0L &&
+            (state.endTimestamp <= now - 60_000L || state.totalSeconds <= 0)
+        ) {
+            TimerStopwatchManager.setTimer(
+                running = false,
+                totalSeconds = 0,
+                secondsLeft = 0,
+                endRealtime = 0L,
+                endTimestamp = 0L
+            )
+        }
+
+        val list = withContext(Dispatchers.IO) { repository.getRunningOrPausedTimers() }
+        for (t in list) {
+            if (t.durationMillis <= 0L || (t.isPaused && t.remainingMillis <= 0L)) {
+                withContext(Dispatchers.IO) {
+                    repository.updateTimerState(t.id, t.durationMillis.coerceAtLeast(0L), 0L, false, false)
+                }
+            } else if (t.isRunning && (t.endTimestamp <= 0L || t.endTimestamp < now - 60_000L)) {
+                // Stale running timer from past session; mark finished so a past timestamp never enters setWhen()
+                withContext(Dispatchers.IO) {
+                    repository.updateTimerState(t.id, t.durationMillis, 0L, false, false)
+                }
+                cancelTimerAlarm(t.id)
+            }
+        }
+        return withContext(Dispatchers.IO) { repository.getRunningOrPausedTimers() }
     }
 
     private suspend fun fastUiTick(): Boolean {
@@ -675,33 +799,11 @@ class TimerService : Service() {
         }
 
         if (expiredTimer != null) {
-            val slot = timerSlotAssignments.remove(expiredTimer.id)
-            if (slot != null) {
-                BaseMultiTimerSlotService.stopSlot(this, slot)
-            }
-            val notifId = (NOTIFICATION_BASE_MULTI_ID + expiredTimer.id).toInt()
-            try {
-                (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(notifId)
-            } catch (_: Exception) {}
-            postedSecondaryNotifIds.remove(notifId)
-            lastDisplayedSecond.remove(expiredTimer.id)
-            lastPausedPostedTimerIds.remove(expiredTimer.id)
-
-            withContext(Dispatchers.IO) {
-                repository.updateTimerState(expiredTimer.id, expiredTimer.durationMillis, 0L, false, false)
-            }
-            TimerStopwatchManager.setTimer(
-                running = false,
-                totalSeconds = (expiredTimer.durationMillis / 1000L).toInt(),
-                secondsLeft = 0,
-                endRealtime = 0L,
-                finished = true,
-                ringing = true,
+            triggerExpiration(
                 timerId = expiredTimer.id,
                 label = expiredTimer.label,
-                endTimestamp = 0L
+                totalSeconds = (expiredTimer.durationMillis / 1000L).toInt()
             )
-            enterRinging()
             return false
         }
 
@@ -714,17 +816,11 @@ class TimerService : Service() {
             }
             TimerStopwatchManager.updateTimerSecondsLeft(secondsLeft)
             if (secondsLeft <= 0) {
-                if (state.timerId != 0L) {
-                    withContext(Dispatchers.IO) {
-                        val entity = repository.getTimerById(state.timerId)
-                        if (entity != null) {
-                            repository.updateTimerState(entity.id, entity.durationMillis, 0L, false, false)
-                        }
-                    }
-                }
-                lastDisplayedSecond.remove(state.timerId)
-                lastPausedPostedTimerIds.remove(state.timerId)
-                enterRinging()
+                triggerExpiration(
+                    timerId = state.timerId,
+                    label = state.label,
+                    totalSeconds = state.totalSeconds
+                )
                 return false
             }
         }
@@ -735,226 +831,38 @@ class TimerService : Service() {
             return false
         }
 
-        val earliestRemainingMillis = runningInDb
-            .filter { it.isRunning && it.endTimestamp > now }
-            .map { it.endTimestamp - now }
-            .let { list ->
-                if (state.hasSession && state.running && state.endRealtime > 0L) {
-                    val primaryRem = state.endRealtime - SystemClock.elapsedRealtime()
-                    if (primaryRem > 0L) list + primaryRem else list
-                } else list
-            }
-            .minOrNull()
-        if (earliestRemainingMillis != null && earliestRemainingMillis > 0L) {
-            scheduleTimerAlarm(SystemClock.elapsedRealtime() + earliestRemainingMillis)
-        }
-
-        val activeSecondary = runningInDb.filter { it.id != state.timerId && (it.isRunning || it.isPaused) }
-        val activeSecondaryIds = activeSecondary.map { it.id }.toSet()
-        val stoppedTimerIds = timerSlotAssignments.keys.filter { it !in activeSecondaryIds }
-        for (tid in stoppedTimerIds) {
-            val slot = timerSlotAssignments.remove(tid)
-            if (slot != null) {
-                BaseMultiTimerSlotService.stopSlot(this, slot)
-            }
-        }
-
-        for (timer in activeSecondary) {
-            val assignedSlot = timerSlotAssignments.getOrPut(timer.id) {
-                val usedSlots = timerSlotAssignments.values.toSet()
-                (0 until BaseMultiTimerSlotService.MAX_SLOTS).firstOrNull { it !in usedSlots } ?: -1
-            }
-            if (assignedSlot != -1 && !BaseMultiTimerSlotService.isSlotRunning(assignedSlot)) {
-                val rem = if (timer.isRunning) (timer.endTimestamp - now).coerceAtLeast(0L) else timer.remainingMillis
-                val sec = ((rem + 999L) / 1000L).toInt()
-                val tot = (timer.durationMillis / 1000L).toInt()
-                val notifId = (NOTIFICATION_BASE_MULTI_ID + timer.id).toInt()
-                preferences = settings.currentNowBarPreferences()
-                val notif = buildTimerNotification(
-                    timerId = timer.id,
-                    label = timer.label,
-                    secondsLeft = sec,
-                    totalSeconds = tot,
-                    running = timer.isRunning,
-                    preferences = preferences,
-                    isPromotedNowBar = true,
-                    endTimestamp = if (timer.isRunning) timer.endTimestamp else 0L
+        if (state.hasSession && state.running && state.endRealtime > 0L && !scheduledAlarmTargets.containsKey(state.timerId)) {
+            val rem = (state.endRealtime - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+            if (rem > 0L) {
+                scheduleTimerAlarmFor(
+                    state.timerId,
+                    state.label,
+                    state.totalSeconds,
+                    System.currentTimeMillis() + rem
                 )
-                NotificationRateLimiter.acquireSlot()
-                BaseMultiTimerSlotService.startSlot(this, assignedSlot, notifId, notif)
-                postedSecondaryNotifIds.add(notifId)
-                if (timer.isRunning) {
-                    lastDisplayedSecond[timer.id] = rem / 1000L
-                } else {
-                    lastPausedPostedTimerIds.add(timer.id)
-                }
             }
         }
-
-        val activeIds = (runningInDb.map { (NOTIFICATION_BASE_MULTI_ID + it.id).toInt() }).toSet()
-        val toCancel = postedSecondaryNotifIds.filter { it !in activeIds }
-        for (id in toCancel) {
-            try {
-                (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(id)
-            } catch (_: Exception) {}
-            postedSecondaryNotifIds.remove(id)
-            val tid = (id - NOTIFICATION_BASE_MULTI_ID).toLong()
-            lastDisplayedSecond.remove(tid)
-            lastPausedPostedTimerIds.remove(tid)
+        for (timer in runningInDb) {
+            if (timer.isRunning && timer.endTimestamp > now && !scheduledAlarmTargets.containsKey(timer.id)) {
+                scheduleTimerAlarmFor(
+                    timer.id,
+                    timer.label,
+                    (timer.durationMillis / 1000L).toInt(),
+                    timer.endTimestamp
+                )
+            }
+        }
+        val runningDbIds = runningInDb.filter { it.isRunning }.map { it.id }.toSet()
+        for (scheduledId in scheduledAlarmTargets.keys.toList()) {
+            if (scheduledId > 0L && scheduledId !in runningDbIds) {
+                cancelTimerAlarm(scheduledId)
+            }
         }
 
         return true
     }
 
-    private fun startNotifDispatcher() {
-        if (notifDispatcherJob?.isActive == true) return
-        notifDispatcherJob = scope.launch {
-            var rrIndex = 0
-            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-
-            while (isActive) {
-                val state = TimerStopwatchManager.timer.value
-                val runningInDb = withContext(Dispatchers.IO) { repository.getRunningOrPausedTimers() }
-
-                if (!state.hasSession && runningInDb.isNotEmpty()) {
-                    val next = runningInDb.firstOrNull { it.isRunning } ?: runningInDb.firstOrNull()
-                    if (next != null) {
-                        val now = System.currentTimeMillis()
-                        val rem = if (next.isRunning) (next.endTimestamp - now).coerceAtLeast(0L) else next.remainingMillis
-                        val sec = ((rem + 999L) / 1000L).toInt()
-                        val tot = (next.durationMillis / 1000L).toInt()
-                        focusTimerSession(next.id, next.label, sec, tot, rem, 0L, next.endTimestamp)
-                        delay(50L)
-                        continue
-                    }
-                }
-
-                if (state.hasSession && !state.running && !state.ringing && state.timerId !in lastPausedPostedTimerIds) {
-                    NotificationRateLimiter.acquireSlot()
-                    preferences = settings.currentNowBarPreferences()
-                    val notif = buildNotification(preferences)
-                    try {
-                        manager.notify(NOTIFICATION_ID, notif)
-                        NotificationRateLimiter.markPostedFromMainThread()
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Unable to post primary paused notification", e)
-                    }
-                    lastPausedPostedTimerIds.add(state.timerId)
-                }
-
-                for (timer in runningInDb) {
-                    if (timer.id == state.timerId) continue
-                    if (timer.isPaused && timer.id !in lastPausedPostedTimerIds) {
-                        NotificationRateLimiter.acquireSlot()
-                        val rem = timer.remainingMillis
-                        val sec = ((rem + 999L) / 1000L).toInt()
-                        val tot = (timer.durationMillis / 1000L).toInt()
-                        val notifId = (NOTIFICATION_BASE_MULTI_ID + timer.id).toInt()
-                        postedSecondaryNotifIds.add(notifId)
-                        preferences = settings.currentNowBarPreferences()
-                        val notif = buildTimerNotification(
-                            timerId = timer.id,
-                            label = timer.label,
-                            secondsLeft = sec,
-                            totalSeconds = tot,
-                            running = false,
-                            preferences = preferences,
-                            isPromotedNowBar = true,
-                            endTimestamp = 0L
-                        )
-                        try {
-                            manager.notify(notifId, notif)
-                            NotificationRateLimiter.markPostedFromMainThread()
-                        } catch (e: Exception) {
-                            Log.e(TAG, "Unable to post secondary paused notification", e)
-                        }
-                        lastPausedPostedTimerIds.add(timer.id)
-                    }
-                }
-
-                val runningTargets = mutableListOf<Long>()
-                if (state.hasSession && state.running) {
-                    runningTargets.add(state.timerId)
-                    lastPausedPostedTimerIds.remove(state.timerId)
-                }
-                for (timer in runningInDb) {
-                    if (timer.id != state.timerId && timer.isRunning) {
-                        runningTargets.add(timer.id)
-                        lastPausedPostedTimerIds.remove(timer.id)
-                    }
-                }
-
-                if (runningTargets.isEmpty()) {
-                    delay(200L)
-                    continue
-                }
-
-                val targetSpacing = maxOf(
-                    NotificationRateLimiter.MIN_GLOBAL_NOTIFY_GAP_MS,
-                    1000L / runningTargets.size
-                )
-
-                rrIndex = (rrIndex + 1) % runningTargets.size
-                val currentTargetId = runningTargets[rrIndex]
-
-                NotificationRateLimiter.acquireSlot(targetSpacing)
-
-                if (currentTargetId == state.timerId) {
-                    val freshState = TimerStopwatchManager.timer.value
-                    if (freshState.hasSession && freshState.running) {
-                        val remMillis = (freshState.endRealtime - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
-                        val curSec = (remMillis + 999L) / 1000L
-                        if (lastDisplayedSecond[freshState.timerId] != curSec) {
-                            lastDisplayedSecond[freshState.timerId] = curSec
-                            preferences = settings.currentNowBarPreferences()
-                            val notif = buildNotification(preferences)
-                            try {
-                                manager.notify(NOTIFICATION_ID, notif)
-                                NotificationRateLimiter.markPostedFromMainThread()
-                            } catch (e: Exception) {
-                                Log.e(TAG, "Unable to update primary notification", e)
-                            }
-                        }
-                    }
-                } else {
-                    val freshTimer = withContext(Dispatchers.IO) { repository.getTimerById(currentTargetId) }
-                    if (freshTimer != null && freshTimer.isRunning) {
-                        val now = System.currentTimeMillis()
-                        val remMillis = (freshTimer.endTimestamp - now).coerceAtLeast(0L)
-                        val curSec = (remMillis + 999L) / 1000L
-                        if (lastDisplayedSecond[freshTimer.id] != curSec) {
-                            lastDisplayedSecond[freshTimer.id] = curSec
-                            val sec = ((remMillis + 999L) / 1000L).toInt()
-                            val tot = (freshTimer.durationMillis / 1000L).toInt()
-                            val notifId = (NOTIFICATION_BASE_MULTI_ID + freshTimer.id).toInt()
-                            postedSecondaryNotifIds.add(notifId)
-                            preferences = settings.currentNowBarPreferences()
-                            val notif = buildTimerNotification(
-                                timerId = freshTimer.id,
-                                label = freshTimer.label,
-                                secondsLeft = sec,
-                                totalSeconds = tot,
-                                running = true,
-                                preferences = preferences,
-                                isPromotedNowBar = true,
-                                endTimestamp = freshTimer.endTimestamp
-                            )
-                            try {
-                                manager.notify(notifId, notif)
-                                NotificationRateLimiter.markPostedFromMainThread()
-                            } catch (e: Exception) {
-                                Log.e(TAG, "Unable to update secondary notification for timer ${freshTimer.id}", e)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private suspend fun enterRinging() {
-        stopLoops()
-        cancelTimerAlarm()
+    private fun acquireRingingWakeLock() {
         val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
         if (wakeLock == null) {
             wakeLock = powerManager?.newWakeLock(
@@ -962,43 +870,191 @@ class TimerService : Service() {
                 "Lucid:TimerServiceRingingWakeLock"
             )?.apply {
                 setReferenceCounted(false)
-                acquire(10 * 60_000L)
+                acquire(60 * 60_000L)
             }
         } else if (wakeLock?.isHeld != true) {
-            wakeLock?.acquire(10 * 60_000L)
+            wakeLock?.acquire(60 * 60_000L)
         }
-        TimerStopwatchManager.markTimerRinging()
-        preferences = settings.currentNowBarPreferences()
-        startRingAudio()
-        withContext(Dispatchers.Main) { postRingingNotification() }
     }
 
-    private fun postRingingNotification() {
+    private fun clearPreviousRingingSession() {
+        val wasRinging = activeRingingTimerId != null || TimerStopwatchManager.timer.value.ringing
+        activeRingingTimerId = null
+        stopRingAudio(releaseWakeLock = true)
+        TimerStopwatchManager.clearAllRinging()
+        if (wasRinging) {
+            sendBroadcast(Intent(ACTION_TIMER_RINGING_DISMISSED).setPackage(packageName))
+        }
+    }
+
+    private fun triggerExpiration(timerId: Long, label: String, totalSeconds: Int) {
+        scope.launch {
+            enterRinging(timerId, label, totalSeconds)
+        }
+    }
+
+    private suspend fun handleTimerExpiredFromAlarm(
+        timerId: Long,
+        intentLabel: String,
+        intentTotalSeconds: Int
+    ) {
         val state = TimerStopwatchManager.timer.value
+        if (state.ringing && state.timerId == timerId) {
+            withContext(Dispatchers.Main) {
+                postRingingNotification()
+                launchTimerRingingActivity(timerId, state.label, state.totalSeconds)
+            }
+            return
+        }
+
+        if (timerId > 0L) {
+            val dbTimer = withContext(Dispatchers.IO) { repository.getTimerById(timerId) }
+            if (dbTimer == null || !dbTimer.isRunning) {
+                checkRemainingTimersOrShutdown()
+                return
+            }
+            enterRinging(
+                timerId = dbTimer.id,
+                label = dbTimer.label.ifBlank { intentLabel },
+                totalSeconds = (dbTimer.durationMillis / 1000L).toInt().coerceAtLeast(intentTotalSeconds)
+            )
+            return
+        }
+
+        val hasValidSession = (state.timerId == 0L && (state.running || state.ringing)) || intentTotalSeconds > 0
+        if (!hasValidSession) {
+            checkRemainingTimersOrShutdown()
+            return
+        }
+        val resolvedLabel = state.label.ifBlank { intentLabel }
+        val resolvedTotal = if (state.totalSeconds > 0) state.totalSeconds else intentTotalSeconds
+        enterRinging(timerId = 0L, label = resolvedLabel, totalSeconds = resolvedTotal)
+    }
+
+    private suspend fun enterRinging(
+        timerId: Long,
+        label: String,
+        totalSeconds: Int
+    ) {
+        val alreadyRingingSame = synchronized(expirationLock) {
+            if (activeRingingTimerId == timerId && TimerStopwatchManager.timer.value.ringing) {
+                true
+            } else {
+                activeRingingTimerId = timerId
+                false
+            }
+        }
+        if (alreadyRingingSame) {
+            withContext(Dispatchers.Main) {
+                postRingingNotification()
+                launchTimerRingingActivity(timerId, label, totalSeconds)
+            }
+            return
+        }
+
+        stopLoops()
+        cancelTimerAlarm(timerId)
+        acquireRingingWakeLock()
+
+        var resolvedLabel = label
+        var resolvedTotal = totalSeconds
+        if (timerId > 0L) {
+            val slot = timerSlotAssignments.remove(timerId)
+            if (slot != null) {
+                BaseMultiTimerSlotService.stopSlot(this, slot)
+            }
+            val notifId = (NOTIFICATION_BASE_MULTI_ID + timerId).toInt()
+            try {
+                (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(notifId)
+            } catch (_: Exception) {}
+            postedSecondaryNotifIds.remove(notifId)
+
+            withContext(Dispatchers.IO) {
+                val entity = repository.getTimerById(timerId)
+                if (entity != null) {
+                    if (resolvedLabel.isBlank()) resolvedLabel = entity.label
+                    if (resolvedTotal <= 0) resolvedTotal = (entity.durationMillis / 1000L).toInt()
+                    repository.updateTimerState(entity.id, entity.durationMillis, 0L, false, false)
+                }
+            }
+        }
+        lastDisplayedSecond.remove(timerId)
+        lastPausedPostedTimerIds.remove(timerId)
+
+        TimerStopwatchManager.markTimerRinging(
+            timerId = timerId,
+            totalSeconds = resolvedTotal,
+            label = resolvedLabel
+        )
+        preferences = settings.currentNowBarPreferences()
+        withContext(Dispatchers.Main) {
+            postRingingNotification()
+            launchTimerRingingActivity(timerId, resolvedLabel, resolvedTotal)
+        }
+        startRingAudio()
+    }
+
+    private fun launchTimerRingingActivity(timerId: Long, label: String, totalSeconds: Int) {
+        val intent = Intent(this, TimerRingingActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_NO_USER_ACTION or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_TIMER_ID, timerId)
+            putExtra(EXTRA_LABEL, label)
+            putExtra(EXTRA_TOTAL_SECONDS, totalSeconds)
+        }
+        runCatching { startActivity(intent) }
+            .onFailure { Log.w(TAG, "Direct TimerRingingActivity launch deferred to full-screen intent", it) }
+    }
+
+    private fun buildRingingNotification(
+        timerId: Long = TimerStopwatchManager.timer.value.timerId,
+        label: String = TimerStopwatchManager.timer.value.label,
+        totalSeconds: Int = TimerStopwatchManager.timer.value.totalSeconds
+    ): Notification {
         val large = nowBar.largeIcon(NowBarNotification.Kind.TIMER, preferences.accentArgb, preferences.isDark)
         val timeText = NowBarFormatting.timerTime(0)
-        val durationText = NowBarFormatting.durationShort(state.totalSeconds * 1000L, this)
-        val subtitle = if (state.label.isNotBlank()) {
-            "${state.label} • ${getString(R.string.timer_times_up)} ($durationText)"
+        val durationText = NowBarFormatting.durationShort(totalSeconds * 1000L, this)
+        val subtitle = if (label.isNotBlank()) {
+            "$label • ${getString(R.string.timer_times_up)} ($durationText)"
         } else {
             "${getString(R.string.timer_times_up)} ($durationText)"
         }
 
+        val fullScreenIntent = Intent(this, TimerRingingActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_NO_USER_ACTION or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_TIMER_ID, timerId)
+            putExtra(EXTRA_LABEL, label)
+            putExtra(EXTRA_TOTAL_SECONDS, totalSeconds)
+        }
+        val fullScreenPendingIntent = PendingIntent.getActivity(
+            this,
+            RING_FULLSCREEN_REQUEST,
+            fullScreenIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val builder = NotificationCompat.Builder(this, RING_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_nowbar)
-            .setContentTitle(if (state.label.isNotBlank()) state.label else timeText)
+            .setContentTitle(if (label.isNotBlank()) label else timeText)
             .setContentText(subtitle)
             .setLargeIcon(large)
-            .setContentIntent(nowBar.openAppPendingIntent(NowBarNotification.INITIAL_TAB_TIMER))
+            .setContentIntent(fullScreenPendingIntent)
+            .setFullScreenIntent(fullScreenPendingIntent, true)
             .setOngoing(true)
             .setAutoCancel(false)
             .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .setUsesChronometer(false)
             .setShowWhen(false)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setColor(preferences.accentArgb)
-            .setColorized(true)
             .addAction(
                 buildNotificationAction(
                     this,
@@ -1008,7 +1064,7 @@ class TimerService : Service() {
                         ACTION_DISMISS_TIMER,
                         NowBarNotification.TARGET_TIMER,
                         RING_DISMISS_REQUEST,
-                        Bundle().apply { putLong(EXTRA_TIMER_ID, state.timerId) }
+                        Bundle().apply { putLong(EXTRA_TIMER_ID, timerId) }
                     )
                 )
             )
@@ -1021,7 +1077,7 @@ class TimerService : Service() {
                         ACTION_ADD_ONE_MINUTE,
                         NowBarNotification.TARGET_TIMER,
                         RING_ADD_REQUEST,
-                        Bundle().apply { putLong(EXTRA_TIMER_ID, state.timerId) }
+                        Bundle().apply { putLong(EXTRA_TIMER_ID, timerId) }
                     )
                 )
             )
@@ -1030,22 +1086,35 @@ class TimerService : Service() {
                     ACTION_DISMISS_TIMER,
                     NowBarNotification.TARGET_TIMER,
                     RING_DELETE_REQUEST,
-                    Bundle().apply { putLong(EXTRA_TIMER_ID, state.timerId) }
+                    Bundle().apply { putLong(EXTRA_TIMER_ID, timerId) }
                 )
             )
 
         builder.addExtras(
-            buildNowBarExtras(timeText, subtitle, preferences.accentArgb, large)
+            nowBar.buildLiveUpdateExtras(
+                formattedTime = timeText,
+                subtitleText = subtitle,
+                accentColorInt = preferences.accentArgb,
+                badgeBitmap = large,
+                pausedChipText = timeText
+            )
         )
 
-        promoteToForeground(builder.build())
+        return builder.build()
+    }
+
+    private fun postRingingNotification() {
+        promoteToForeground(buildRingingNotification())
     }
 
     private fun dismissRinging() {
         stopLoops()
-        cancelTimerAlarm()
-        stopRingAudio()
         val timerId = TimerStopwatchManager.timer.value.timerId
+        cancelTimerAlarm(timerId)
+        activeRingingTimerId = null
+        stopRingAudio(releaseWakeLock = true)
+        sendBroadcast(Intent(ACTION_TIMER_RINGING_DISMISSED).setPackage(packageName))
+        TimerStopwatchManager.clearAllRinging()
         TimerStopwatchManager.setTimer(
             running = false,
             totalSeconds = 0,
@@ -1066,7 +1135,14 @@ class TimerService : Service() {
         if (timerId != 0L) {
             checkRemainingTimersOrShutdown()
         } else {
-            stopSelf()
+            scope.launch {
+                val remaining = withContext(Dispatchers.IO) { repository.getRunningOrPausedTimers() }
+                if (remaining.isNotEmpty()) {
+                    checkRemainingTimersOrShutdown()
+                } else {
+                    withContext(Dispatchers.Main) { stopSelf() }
+                }
+            }
         }
     }
 
@@ -1090,7 +1166,7 @@ class TimerService : Service() {
             Pair(enabled, pattern)
         }
 
-        stopRingAudio()
+        stopRingAudio(releaseWakeLock = false)
 
         val policy = runCatching {
             settings.timerVolumePolicyFlow.first()
@@ -1105,44 +1181,58 @@ class TimerService : Service() {
             }.getOrDefault(0.85f)
         }
 
-        if (soundEnabled && targetVol > 0.001f && ringtoneUri.isNotBlank() && ringtoneUri != "silent") {
-            val uri: Uri? = runCatching { Uri.parse(ringtoneUri) }.getOrNull()
+        if (soundEnabled && targetVol > 0.001f && ringtoneUri != "silent") {
+            val uri: Uri? = ringtoneUri.takeIf { it.isNotBlank() }?.let {
+                runCatching { Uri.parse(it) }.getOrNull()
+            }
             val source = uri
                 ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
                 ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
 
-            val attributes = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_ALARM)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                .build()
+            if (source != null) {
+                val attributes = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
 
-            val player = MediaPlayer()
-            var started = false
-            try {
-                player.setAudioAttributes(attributes)
-                player.setDataSource(applicationContext, source)
-                player.isLooping = true
-                player.setVolume(targetVol, targetVol)
-                player.prepare()
-                player.start()
-                mediaPlayer = player
-                started = true
-            } catch (e: Exception) {
-                Log.e(TAG, "Unable to play the timer ringtone", e)
-                runCatching { player.release() }
-            }
+                val focusReq = AudioFocusRequest
+                    .Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                    .setAudioAttributes(attributes)
+                    .setAcceptsDelayedFocusGain(false)
+                    .setOnAudioFocusChangeListener { }
+                    .build()
+                audioFocusRequest = focusReq
+                runCatching { audioManager?.requestAudioFocus(focusReq) }
 
-            if (!started) {
+                val player = MediaPlayer()
+                var started = false
                 try {
-                    val fallback = RingtoneManager.getRingtone(applicationContext, source)
-                    fallback?.audioAttributes = attributes
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        fallback?.volume = targetVol
-                    }
-                    fallback?.play()
-                    ringtone = fallback
+                    player.setAudioAttributes(attributes)
+                    player.setDataSource(applicationContext, source)
+                    player.isLooping = true
+                    player.setVolume(targetVol, targetVol)
+                    player.prepare()
+                    player.start()
+                    mediaPlayer = player
+                    started = true
                 } catch (e: Exception) {
-                    Log.e(TAG, "Unable to play the fallback ringtone", e)
+                    Log.e(TAG, "Unable to play the timer ringtone", e)
+                    runCatching { player.release() }
+                }
+
+                if (!started) {
+                    try {
+                        val fallback = RingtoneManager.getRingtone(applicationContext, source)
+                        fallback?.audioAttributes = attributes
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            fallback?.volume = targetVol
+                        }
+                        fallback?.play()
+                        ringtone = fallback
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Unable to play the fallback ringtone", e)
+                    }
                 }
             }
         }
@@ -1172,7 +1262,7 @@ class TimerService : Service() {
         }
     }
 
-    private fun stopRingAudio() {
+    private fun stopRingAudio(releaseWakeLock: Boolean = true) {
         try {
             mediaPlayer?.stop()
         } catch (_: Exception) {
@@ -1191,9 +1281,15 @@ class TimerService : Service() {
             vibrator?.cancel()
         } catch (_: Exception) {
         }
-        try {
-            if (wakeLock?.isHeld == true) wakeLock?.release()
-        } catch (_: Exception) {
+        audioFocusRequest?.let { req ->
+            runCatching { audioManager?.abandonAudioFocusRequest(req) }
+        }
+        audioFocusRequest = null
+        if (releaseWakeLock) {
+            try {
+                if (wakeLock?.isHeld == true) wakeLock?.release()
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -1228,6 +1324,50 @@ class TimerService : Service() {
         promoteToForeground(buildNotification(preferences))
     }
 
+    private fun cancelMainNotification() {
+        runCatching {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.cancel(NOTIFICATION_ID)
+        }
+    }
+
+    private fun postTransitionNotification() {
+        scope.launch { postTransitionNotificationAsync() }
+    }
+
+    private suspend fun postTransitionNotificationAsync() {
+        if (TimerStopwatchManager.timer.value.ringing) return
+        if (TimerStopwatchManager.timerNotificationDismissedByUser) return
+
+        activeChannelId = nowBar.ensureChannel(
+            CHANNEL_ID,
+            getString(R.string.now_bar_channel_timer),
+            getString(R.string.now_bar_channel_description)
+        )
+        preferences = settings.currentNowBarPreferences()
+        val now = System.currentTimeMillis()
+        val runningInDb = sanitizePersistedTimers(now)
+        val notification = buildSoonestNotification(preferences, runningInDb, now) ?: run {
+            withContext(Dispatchers.Main) { shutdown() }
+            return
+        }
+        withContext(Dispatchers.Main) {
+            if (TimerStopwatchManager.timer.value.ringing) return@withContext
+            if (TimerStopwatchManager.timerNotificationDismissedByUser) return@withContext
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            try {
+                if (!isForeground) {
+                    promoteToForeground(notification)
+                } else {
+                    manager.notify(NOTIFICATION_ID, notification)
+                    nowBar.logPromotionDiagnostics(TAG, notification, NOTIFICATION_ID, activeChannelId)
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Unable to update timer notification", e)
+            }
+        }
+    }
+
     private fun promoteToForeground(notification: Notification) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -1241,6 +1381,7 @@ class TimerService : Service() {
             }
             isForeground = true
             NotificationRateLimiter.markPostedFromMainThread()
+            nowBar.logPromotionDiagnostics(TAG, notification, NOTIFICATION_ID, activeChannelId)
         } catch (e: Exception) {
             Log.e(TAG, "Unable to enter the foreground", e)
             stopSelf()
@@ -1249,34 +1390,123 @@ class TimerService : Service() {
 
     private fun shutdown() {
         stopLoops()
-        cancelTimerAlarm()
-        stopRingAudio()
+        cancelAllTimerAlarms()
+        stopRingAudio(releaseWakeLock = true)
         timerSlotAssignments.clear()
         try {
             BaseMultiTimerSlotService.stopAllSlots(this)
         } catch (_: Exception) {}
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        cancelMainNotification()
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         isForeground = false
         lastDisplayedSecond.clear()
         lastPausedPostedTimerIds.clear()
         stopSelf()
     }
 
+    private fun buildSoonestNotification(
+        preferences: SettingsDataStore.NowBarPreferences,
+        runningInDb: List<TimerEntity>,
+        now: Long
+    ): Notification? {
+        val state = TimerStopwatchManager.timer.value
+
+        data class Candidate(
+            val timerId: Long,
+            val label: String,
+            val secondsLeft: Int,
+            val totalSeconds: Int,
+            val running: Boolean,
+            val endTimestamp: Long
+        )
+
+        val candidates = mutableListOf<Candidate>()
+        if (state.hasSession && !state.ringing) {
+            val endTs = if (state.running) {
+                when {
+                    state.endTimestamp > now -> state.endTimestamp
+                    state.endRealtime > 0L -> now + (state.endRealtime - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+                    state.secondsLeft > 0 -> now + state.secondsLeft * 1000L
+                    else -> 0L
+                }
+            } else 0L
+            val remSec = if (state.running && endTs > now) {
+                (((endTs - now) + 999L) / 1000L).toInt()
+            } else {
+                state.secondsLeft.coerceAtLeast(0)
+            }
+            if ((state.running && endTs > now) || (!state.running && remSec > 0)) {
+                candidates += Candidate(
+                    timerId = state.timerId,
+                    label = state.label,
+                    secondsLeft = remSec,
+                    totalSeconds = state.totalSeconds,
+                    running = state.running,
+                    endTimestamp = endTs
+                )
+            }
+        }
+        for (t in runningInDb) {
+            if (t.id == state.timerId && candidates.any { it.timerId == t.id }) continue
+            if (t.isRunning && t.endTimestamp > now) {
+                val remMs = (t.endTimestamp - now).coerceAtLeast(0L)
+                candidates += Candidate(
+                    timerId = t.id,
+                    label = t.label,
+                    secondsLeft = ((remMs + 999L) / 1000L).toInt(),
+                    totalSeconds = (t.durationMillis / 1000L).toInt(),
+                    running = true,
+                    endTimestamp = t.endTimestamp
+                )
+            } else if (t.isPaused && t.remainingMillis > 0L) {
+                candidates += Candidate(
+                    timerId = t.id,
+                    label = t.label,
+                    secondsLeft = ((t.remainingMillis + 999L) / 1000L).toInt(),
+                    totalSeconds = (t.durationMillis / 1000L).toInt(),
+                    running = false,
+                    endTimestamp = 0L
+                )
+            }
+        }
+
+        val chosen = candidates.filter { it.running }.minByOrNull { it.endTimestamp }
+            ?: candidates.firstOrNull { !it.running }
+            ?: return null
+
+        return buildTimerNotification(
+            timerId = chosen.timerId,
+            label = chosen.label,
+            secondsLeft = chosen.secondsLeft,
+            totalSeconds = chosen.totalSeconds,
+            running = chosen.running,
+            preferences = preferences,
+            isPromotedNowBar = true,
+            endTimestamp = chosen.endTimestamp
+        )
+    }
+
     private fun buildNotification(preferences: SettingsDataStore.NowBarPreferences): Notification {
         val state = TimerStopwatchManager.timer.value
+        val now = System.currentTimeMillis()
         val endTs = if (state.running) {
-            if (state.endTimestamp > 0L) {
+            if (state.endTimestamp > now) {
                 state.endTimestamp
             } else if (state.endRealtime > 0L) {
-                System.currentTimeMillis() + (state.endRealtime - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+                now + (state.endRealtime - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
             } else 0L
         } else 0L
+        val currentSecondsLeft = if (state.running && endTs > now) {
+            (((endTs - now) + 999L) / 1000L).toInt()
+        } else {
+            state.secondsLeft.coerceAtLeast(0)
+        }
         return buildTimerNotification(
             timerId = state.timerId,
             label = state.label,
-            secondsLeft = state.secondsLeft,
+            secondsLeft = currentSecondsLeft,
             totalSeconds = state.totalSeconds,
-            running = state.running,
+            running = state.running && endTs > now,
             preferences = preferences,
             isPromotedNowBar = true,
             endTimestamp = endTs
@@ -1320,12 +1550,22 @@ class TimerService : Service() {
         val leftRequestCode = if (timerId != 0L) (30000 + timerId * 2).toInt() else NowBarNotification.LEFT_TIMER_REQUEST
         val rightRequestCode = if (timerId != 0L) (30000 + timerId * 2 + 1).toInt() else NowBarNotification.RIGHT_TIMER_REQUEST
 
-        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, activeChannelId)
             .setSmallIcon(R.drawable.ic_stat_nowbar)
             .setContentTitle(contentTitle)
             .setContentText(timeText)
+            .setSubText(subtitle)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(timeText).setSummaryText(subtitle))
             .setLargeIcon(badgeIcon)
             .setContentIntent(nowBar.openAppPendingIntent(NowBarNotification.INITIAL_TAB_TIMER))
+            .setDeleteIntent(
+                nowBar.actionPendingIntent(
+                    ACTION_NOTIFICATION_DISMISSED,
+                    NowBarNotification.TARGET_TIMER,
+                    NowBarNotification.DELETE_TIMER_REQUEST,
+                    Bundle().apply { putLong(EXTRA_TIMER_ID, timerId) }
+                )
+            )
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
@@ -1333,56 +1573,68 @@ class TimerService : Service() {
             .setCategory(NotificationCompat.CATEGORY_STOPWATCH)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setColor(accent)
-            .setColorized(true)
 
+        val now = System.currentTimeMillis()
+        val pausedChipLabel: String?
         if (running && secondsLeft > 0) {
-            val targetWhen = if (endTimestamp > 0L) endTimestamp else (System.currentTimeMillis() + secondsLeft * 1000L)
-            builder.setWhen(targetWhen)
+            val endTimeMs = if (endTimestamp > now) endTimestamp else (now + secondsLeft * 1000L)
+            builder.setWhen(endTimeMs)
             builder.setUsesChronometer(true)
             builder.setChronometerCountDown(true)
             builder.setShowWhen(true)
+            pausedChipLabel = null
         } else {
             builder.setShowWhen(false)
             builder.setUsesChronometer(false)
+            pausedChipLabel = getString(R.string.now_bar_paused_chip)
         }
-            .addAction(
-                buildNotificationAction(
-                    this,
-                    R.drawable.ic_action_close,
-                    getString(R.string.action_cancel),
-                    nowBar.actionPendingIntent(
-                        if (timerId != 0L) ACTION_CANCEL_MULTI else ACTION_CANCEL,
-                        NowBarNotification.TARGET_TIMER,
-                        leftRequestCode,
-                        Bundle().apply { putLong(EXTRA_TIMER_ID, timerId) }
-                    )
+
+        builder.addAction(
+            buildNotificationAction(
+                this,
+                R.drawable.ic_action_close,
+                getString(R.string.action_cancel),
+                nowBar.actionPendingIntent(
+                    if (timerId != 0L) ACTION_CANCEL_MULTI else ACTION_CANCEL,
+                    NowBarNotification.TARGET_TIMER,
+                    leftRequestCode,
+                    Bundle().apply { putLong(EXTRA_TIMER_ID, timerId) }
                 )
             )
-            .addAction(
-                buildNotificationAction(
-                    this,
-                    if (running) R.drawable.ic_action_pause else R.drawable.ic_action_play,
-                    if (running) getString(R.string.action_pause) else getString(R.string.action_resume),
-                    nowBar.actionPendingIntent(
-                        if (timerId != 0L) {
-                            if (running) ACTION_PAUSE_MULTI else ACTION_START_MULTI
-                        } else {
-                            if (running) ACTION_PAUSE else ACTION_RESUME
-                        },
-                        NowBarNotification.TARGET_TIMER,
-                        rightRequestCode,
-                        Bundle().apply {
-                            putLong(EXTRA_TIMER_ID, timerId)
-                            putString(EXTRA_LABEL, label)
-                            putInt(EXTRA_SECONDS, secondsLeft)
-                            putInt(EXTRA_TOTAL_SECONDS, totalSeconds)
-                        }
-                    )
+        )
+        builder.addAction(
+            buildNotificationAction(
+                this,
+                if (running) R.drawable.ic_action_pause else R.drawable.ic_action_play,
+                if (running) getString(R.string.action_pause) else getString(R.string.action_resume),
+                nowBar.actionPendingIntent(
+                    if (timerId != 0L) {
+                        if (running) ACTION_PAUSE_MULTI else ACTION_START_MULTI
+                    } else {
+                        if (running) ACTION_PAUSE else ACTION_RESUME
+                    },
+                    NowBarNotification.TARGET_TIMER,
+                    rightRequestCode,
+                    Bundle().apply {
+                        putLong(EXTRA_TIMER_ID, timerId)
+                        putString(EXTRA_LABEL, label)
+                        putInt(EXTRA_SECONDS, secondsLeft)
+                        putInt(EXTRA_TOTAL_SECONDS, totalSeconds)
+                    }
                 )
             )
+        )
 
         if (isPromotedNowBar) {
-            builder.addExtras(buildNowBarExtras(timeText, subtitle, accent, badgeIcon))
+            builder.addExtras(
+                nowBar.buildLiveUpdateExtras(
+                    formattedTime = timeText,
+                    subtitleText = subtitle,
+                    accentColorInt = accent,
+                    badgeBitmap = badgeIcon,
+                    pausedChipText = pausedChipLabel
+                )
+            )
         }
         return builder.build()
     }
@@ -1401,64 +1653,87 @@ class TimerService : Service() {
             .setShowsUserInterface(false)
             .build()
 
-    private fun buildNowBarExtras(
-        formattedTime: String,
-        subtitleText: String,
-        accentColorInt: Int,
-        badgeBitmap: Bitmap
-    ): Bundle = Bundle().apply {
-        putBoolean("android.requestPromotedOngoing", true)
-        putString("android.shortCriticalText", formattedTime)
-        putInt("android.ongoingActivityNoti.style", 1)
-        putString("android.ongoingActivityNoti.primaryInfo", formattedTime)
-        putString("android.ongoingActivityNoti.secondaryInfo", subtitleText)
-        putString("android.ongoingActivityNoti.nowbarPrimaryInfo", formattedTime)
-        putString("android.ongoingActivityNoti.nowbarSecondaryInfo", subtitleText)
-        putInt("android.ongoingActivityNoti.chipBgColor", accentColorInt)
-        putParcelable(
-            "android.ongoingActivityNoti.chipIcon",
-            Icon.createWithBitmap(badgeBitmap)
-        )
-        putString("android.ongoingActivityNoti.chipExpandedText", formattedTime)
-
-        putInt("android.ongoingActivityNoti.actionType", 1)
-        putInt("android.ongoingActivityNoti.actionPrimarySet", 0)
-    }
-
-    private fun scheduleTimerAlarm(endRealtime: Long) {
-        val alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        val intent = Intent(this, TimerService::class.java).apply {
-            action = ACTION_TIMER_EXPIRED
+    private fun scheduleTimerAlarmFor(
+        timerId: Long,
+        label: String,
+        totalSeconds: Int,
+        triggerAtMillis: Long
+    ) {
+        val prev = scheduledAlarmTargets[timerId]
+        val reqCode = timerAlarmRequestCode(timerId)
+        val intent = Intent(this, TimerReceiver::class.java).apply {
+            action = TimerReceiver.ACTION_TIMER_EXPIRED
+            putExtra(EXTRA_TIMER_ID, timerId)
+            putExtra(EXTRA_LABEL, label)
+            putExtra(EXTRA_TOTAL_SECONDS, totalSeconds)
         }
-        val pendingIntent = PendingIntent.getService(
+        if (prev != null && kotlin.math.abs(prev - triggerAtMillis) < 500L) {
+            val existing = PendingIntent.getBroadcast(
+                this,
+                reqCode,
+                intent,
+                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+            )
+            if (existing != null) return
+        }
+        scheduledAlarmTargets[timerId] = triggerAtMillis
+
+        val alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val pendingIntent = PendingIntent.getBroadcast(
             this,
-            TIMER_ALARM_REQUEST,
+            reqCode,
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val canExact = AlarmScheduler(this).canScheduleExactAlarms()
         try {
-            alarmManager.setExactAndAllowWhileIdle(
-                AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                endRealtime,
-                pendingIntent
-            )
+            if (canExact) {
+                val showIntent = PendingIntent.getActivity(
+                    this,
+                    timerShowRequestCode(timerId),
+                    Intent(this, MainActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        putExtra(NowBarNotification.EXTRA_INITIAL_TAB, NowBarNotification.INITIAL_TAB_TIMER)
+                    },
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                alarmManager.setAlarmClock(
+                    AlarmManager.AlarmClockInfo(triggerAtMillis, showIntent),
+                    pendingIntent
+                )
+            } else {
+                alarmManager.setAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    triggerAtMillis,
+                    pendingIntent
+                )
+            }
         } catch (_: SecurityException) {
-            alarmManager.setAndAllowWhileIdle(
-                AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                endRealtime,
-                pendingIntent
-            )
+            try {
+                alarmManager.setExactAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    triggerAtMillis,
+                    pendingIntent
+                )
+            } catch (_: SecurityException) {
+                alarmManager.setAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    triggerAtMillis,
+                    pendingIntent
+                )
+            }
         }
     }
 
-    private fun cancelTimerAlarm() {
+    private fun cancelTimerAlarm(timerId: Long = 0L) {
+        scheduledAlarmTargets.remove(timerId)
         val alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        val intent = Intent(this, TimerService::class.java).apply {
-            action = ACTION_TIMER_EXPIRED
+        val intent = Intent(this, TimerReceiver::class.java).apply {
+            action = TimerReceiver.ACTION_TIMER_EXPIRED
         }
-        val pendingIntent = PendingIntent.getService(
+        val pendingIntent = PendingIntent.getBroadcast(
             this,
-            TIMER_ALARM_REQUEST,
+            timerAlarmRequestCode(timerId),
             intent,
             PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
         )
@@ -1466,13 +1741,29 @@ class TimerService : Service() {
             alarmManager.cancel(pendingIntent)
             pendingIntent.cancel()
         }
+        val showPi = PendingIntent.getActivity(
+            this,
+            timerShowRequestCode(timerId),
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )
+        if (showPi != null) {
+            showPi.cancel()
+        }
+    }
+
+    private fun cancelAllTimerAlarms() {
+        val ids = (scheduledAlarmTargets.keys + 0L).toSet()
+        for (id in ids) {
+            cancelTimerAlarm(id)
+        }
     }
 
     companion object {
         private const val TAG = "TimerService"
 
         const val NOTIFICATION_ID = 42001
-        const val CHANNEL_ID = "lucid_timer_ongoing"
+        const val CHANNEL_ID = "lucid_timer_nowbar"
         const val RING_CHANNEL_ID = "lucid_timer_ringing"
 
         const val ACTION_START = "com.lucid.alarm.timer.START"
@@ -1487,7 +1778,9 @@ class TimerService : Service() {
         const val ACTION_SYNC_MULTI = "com.lucid.alarm.timer.SYNC_MULTI"
         const val ACTION_DISMISS_TIMER = "com.lucid.alarm.timer.DISMISS"
         const val ACTION_ADD_ONE_MINUTE = "com.lucid.alarm.timer.ADD_ONE_MINUTE"
-        const val ACTION_TIMER_EXPIRED = "com.lucid.alarm.timer.EXPIRED"
+        const val ACTION_TIMER_EXPIRED = TimerReceiver.ACTION_TIMER_EXPIRED
+        const val ACTION_TIMER_RINGING_DISMISSED = "com.lucid.alarm.timer.RINGING_DISMISSED"
+        const val ACTION_NOTIFICATION_DISMISSED = "com.lucid.alarm.timer.NOTIFICATION_DISMISSED"
 
         const val EXTRA_SECONDS = "extra_seconds"
         const val EXTRA_TOTAL_SECONDS = "extra_total_seconds"
@@ -1503,14 +1796,22 @@ class TimerService : Service() {
         private const val RING_DISMISS_REQUEST = 9201
         private const val RING_ADD_REQUEST = 9202
         private const val RING_DELETE_REQUEST = 9203
-        private const val TIMER_ALARM_REQUEST = 9204
+        private const val RING_FULLSCREEN_REQUEST = 9204
+        private const val TIMER_ALARM_REQUEST_BASE = 100_000
+        private const val TIMER_SHOW_REQUEST_BASE = 200_000
+
+        fun timerAlarmRequestCode(timerId: Long): Int =
+            TIMER_ALARM_REQUEST_BASE + (timerId.coerceAtLeast(0L) % 50_000L).toInt()
+
+        fun timerShowRequestCode(timerId: Long): Int =
+            TIMER_SHOW_REQUEST_BASE + (timerId.coerceAtLeast(0L) % 50_000L).toInt()
 
         fun start(context: Context, seconds: Int) {
             val intent = Intent(context, TimerService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_SECONDS, seconds)
             }
-            ContextCompat.startForegroundService(context, intent)
+            NowBarNotification.safeStartForegroundService(context, intent)
         }
 
         fun startMultiTimer(context: Context, timerId: Long, label: String, secondsLeft: Int, totalSeconds: Int) {
@@ -1521,7 +1822,7 @@ class TimerService : Service() {
                 putExtra(EXTRA_SECONDS, secondsLeft)
                 putExtra(EXTRA_TOTAL_SECONDS, totalSeconds)
             }
-            ContextCompat.startForegroundService(context, intent)
+            NowBarNotification.safeStartForegroundService(context, intent)
         }
 
         fun focusTimer(
@@ -1544,12 +1845,12 @@ class TimerService : Service() {
                 putExtra(EXTRA_END_REALTIME, endRealtime)
                 putExtra(EXTRA_END_TIMESTAMP, endTimestamp)
             }
-            ContextCompat.startForegroundService(context, intent)
+            NowBarNotification.safeStartForegroundService(context, intent)
         }
 
         fun pause(context: Context) {
             val intent = Intent(context, TimerService::class.java).apply { action = ACTION_PAUSE }
-            ContextCompat.startForegroundService(context, intent)
+            NowBarNotification.safeStartForegroundService(context, intent)
         }
 
         fun pauseMultiTimer(context: Context, timerId: Long) {
@@ -1557,12 +1858,12 @@ class TimerService : Service() {
                 action = ACTION_PAUSE_MULTI
                 putExtra(EXTRA_TIMER_ID, timerId)
             }
-            ContextCompat.startForegroundService(context, intent)
+            NowBarNotification.safeStartForegroundService(context, intent)
         }
 
         fun resume(context: Context) {
             val intent = Intent(context, TimerService::class.java).apply { action = ACTION_RESUME }
-            ContextCompat.startForegroundService(context, intent)
+            NowBarNotification.safeStartForegroundService(context, intent)
         }
 
         fun adjust(context: Context, deltaSeconds: Int) {
@@ -1570,12 +1871,12 @@ class TimerService : Service() {
                 action = ACTION_ADJUST
                 putExtra(EXTRA_DELTA_SECONDS, deltaSeconds)
             }
-            ContextCompat.startForegroundService(context, intent)
+            NowBarNotification.safeStartForegroundService(context, intent)
         }
 
         fun cancel(context: Context) {
             val intent = Intent(context, TimerService::class.java).apply { action = ACTION_CANCEL }
-            ContextCompat.startForegroundService(context, intent)
+            NowBarNotification.safeStartForegroundService(context, intent)
         }
 
         fun stopMultiTimer(context: Context, timerId: Long) {
@@ -1583,26 +1884,26 @@ class TimerService : Service() {
                 action = ACTION_CANCEL_MULTI
                 putExtra(EXTRA_TIMER_ID, timerId)
             }
-            ContextCompat.startForegroundService(context, intent)
+            NowBarNotification.safeStartForegroundService(context, intent)
         }
 
         fun syncActiveTimers(context: Context) {
             val intent = Intent(context, TimerService::class.java).apply { action = ACTION_SYNC_MULTI }
-            ContextCompat.startForegroundService(context, intent)
+            NowBarNotification.safeStartForegroundService(context, intent)
         }
 
         fun dismiss(context: Context) {
             val intent = Intent(context, TimerService::class.java).apply {
                 action = ACTION_DISMISS_TIMER
             }
-            ContextCompat.startForegroundService(context, intent)
+            NowBarNotification.safeStartForegroundService(context, intent)
         }
 
         fun addOneMinute(context: Context) {
             val intent = Intent(context, TimerService::class.java).apply {
                 action = ACTION_ADD_ONE_MINUTE
             }
-            ContextCompat.startForegroundService(context, intent)
+            NowBarNotification.safeStartForegroundService(context, intent)
         }
     }
 }

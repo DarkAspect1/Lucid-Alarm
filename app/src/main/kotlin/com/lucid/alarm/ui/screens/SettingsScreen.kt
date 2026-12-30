@@ -84,7 +84,11 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import com.lucid.alarm.service.NowBarNotification
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -348,6 +352,20 @@ fun SettingsScreen(
     val cardShape = RoundedCornerShape(26.dp)
     val listState = rememberLazyListState()
 
+    var liveStatus by remember {
+        mutableStateOf(NowBarNotification.inspectLiveNotificationStatus(context))
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                liveStatus = NowBarNotification.inspectLiveNotificationStatus(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     val showScrollToTop by remember {
         derivedStateOf {
             !listState.isScrollInProgress && (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 220)
@@ -437,6 +455,72 @@ fun SettingsScreen(
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurface
                     )
+                }
+            }
+
+            if (liveStatus.hasIssue) {
+                item(key = "live_notification_status") {
+                    val isNotifIssue = liveStatus.hasNotificationIssue
+                    Surface(
+                        shape = cardShape,
+                        color = cardBg,
+                        contentColor = cardContentColor,
+                        border = null,
+                        shadowElevation = 2.dp,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp, vertical = 18.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = stringResource(
+                                    if (isNotifIssue) {
+                                        R.string.live_notif_status_title_blocked
+                                    } else {
+                                        R.string.live_notif_status_title_battery
+                                    }
+                                ),
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = accentColor
+                            )
+                            Text(
+                                text = stringResource(
+                                    if (isNotifIssue) {
+                                        R.string.live_notif_status_desc_blocked
+                                    } else {
+                                        R.string.live_notif_status_desc_battery
+                                    }
+                                ),
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Button(
+                                onClick = {
+                                    if (isNotifIssue) {
+                                        NowBarNotification.openLiveNotificationSettings(context)
+                                    } else {
+                                        NowBarNotification.openBatterySettings(context)
+                                    }
+                                },
+                                shape = RoundedCornerShape(20.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = stringResource(
+                                        if (isNotifIssue) {
+                                            R.string.live_notif_status_btn_enable
+                                        } else {
+                                            R.string.live_notif_status_btn_battery
+                                        }
+                                    )
+                                )
+                            }
+                        }
+                    }
                 }
             }
 

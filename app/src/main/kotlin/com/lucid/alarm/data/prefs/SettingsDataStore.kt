@@ -328,6 +328,29 @@ class SettingsDataStore(private val context: Context) {
         )
     }
 
+    data class ClockWidgetPreferences(
+        val is24Hour: Boolean,
+        val removeLeadingZero: Boolean,
+        val appFontStyle: AppFontStyle,
+        val appCustomFontPath: String
+    )
+
+    suspend fun currentClockWidgetPreferences(): ClockWidgetPreferences {
+        val prefs = context.settingsDataStore.data.first()
+        val timeFormat = runCatching {
+            TimeFormat.valueOf(prefs[KEY_TIME_FORMAT] ?: TimeFormat.TWELVE_HOUR.name)
+        }.getOrDefault(TimeFormat.TWELVE_HOUR)
+        val appFontStyle = runCatching {
+            AppFontStyle.valueOf(prefs[KEY_APP_FONT_STYLE] ?: AppFontStyle.SYSTEM_DEFAULT.name)
+        }.getOrDefault(AppFontStyle.SYSTEM_DEFAULT)
+        return ClockWidgetPreferences(
+            is24Hour = timeFormat.is24Hour,
+            removeLeadingZero = prefs[KEY_REMOVE_LEADING_ZERO] ?: true,
+            appFontStyle = appFontStyle,
+            appCustomFontPath = prefs[KEY_APP_CUSTOM_FONT_PATH].orEmpty()
+        )
+    }
+
     data class NowBarPreferences(
         val accentArgb: Int,
         val is24Hour: Boolean,

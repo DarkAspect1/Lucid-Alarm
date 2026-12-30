@@ -25,6 +25,7 @@ class TimerWidgetProvider : AppWidgetProvider() {
             ACTION_TIMER_TOGGLE -> {
                 val timer = TimerStopwatchManager.timer.value
                 when {
+                    timer.ringing -> TimerService.dismiss(context)
                     timer.running -> TimerService.pause(context)
                     timer.secondsLeft > 0 -> TimerService.resume(context)
                     else -> TimerService.start(context, 300)
@@ -33,7 +34,12 @@ class TimerWidgetProvider : AppWidgetProvider() {
                 return
             }
             ACTION_TIMER_RESET -> {
-                TimerService.cancel(context)
+                val timer = TimerStopwatchManager.timer.value
+                if (timer.ringing) {
+                    TimerService.dismiss(context)
+                } else {
+                    TimerService.cancel(context)
+                }
                 WidgetUpdater.updateTimerWidgets(context)
                 return
             }
@@ -167,21 +173,24 @@ class TimerWidgetProvider : AppWidgetProvider() {
         )
         views.setImageViewBitmap(R.id.timer_ring_image, ringBm)
 
-        if (timer.running && timer.endRealtime > SystemClock.elapsedRealtime()) {
+        if (timer.running && !timer.ringing && timer.endRealtime > SystemClock.elapsedRealtime()) {
             views.setViewVisibility(R.id.timer_chronometer, View.VISIBLE)
             views.setViewVisibility(R.id.timer_text, View.GONE)
             views.setChronometer(R.id.timer_chronometer, timer.endRealtime, null, true)
             views.setTextColor(R.id.timer_chronometer, primaryColor)
         } else {
+            views.setChronometer(R.id.timer_chronometer, SystemClock.elapsedRealtime(), null, false)
             views.setViewVisibility(R.id.timer_chronometer, View.GONE)
             views.setViewVisibility(R.id.timer_text, View.VISIBLE)
-            val staticText = if (timer.secondsLeft > 0) formatSeconds(timer.secondsLeft) else "00:00"
+            val safeSec = timer.secondsLeft.coerceAtLeast(0)
+            val staticText = if (!timer.ringing && safeSec > 0) formatSeconds(safeSec) else "00:00"
             views.setTextViewText(R.id.timer_text, staticText)
             views.setTextColor(R.id.timer_text, primaryColor)
         }
 
         val labelText = when {
             timer.label.isNotBlank() -> timer.label
+            timer.ringing -> localizedContext.getString(R.string.timer_times_up)
             timer.running -> localizedContext.getString(R.string.widget_timer_title)
             timer.secondsLeft > 0 -> localizedContext.getString(R.string.status_paused)
             else -> localizedContext.getString(R.string.widget_timer_title)

@@ -7,16 +7,12 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.graphics.Bitmap
-import android.graphics.drawable.Icon
 import android.os.Build
-import android.os.Bundle
 import android.os.IBinder
 import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.DrawableRes
 import androidx.core.app.NotificationCompat
-import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.IconCompat
 import com.lucid.alarm.R
 import com.lucid.alarm.data.prefs.AccentColor
@@ -24,17 +20,17 @@ import com.lucid.alarm.data.prefs.SettingsDataStore
 import com.lucid.alarm.ui.NowBarFormatting
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class StopwatchService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private var tickerJob: Job? = null
+
+    private var isForeground = false
+    private var activeChannelId: String = CHANNEL_ID
 
     private lateinit var nowBar: NowBarNotification
     private lateinit var settings: SettingsDataStore
@@ -50,29 +46,38 @@ class StopwatchService : Service() {
         super.onCreate()
         nowBar = NowBarNotification(this)
         settings = SettingsDataStore(applicationContext)
-        nowBar.ensureChannel(
+        activeChannelId = nowBar.ensureChannel(
             CHANNEL_ID,
             getString(R.string.now_bar_channel_stopwatch),
             getString(R.string.now_bar_channel_stopwatch_description)
         )
-
         scope.launch { preferences = settings.currentNowBarPreferences() }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val action = intent?.action
 
-        ensureForeground()
+        if (action == ACTION_NOTIFICATION_DISMISSED) {
+            TimerStopwatchManager.stopwatchNotificationDismissedByUser = true
+            return if (TimerStopwatchManager.stopwatch.value.hasSession) START_STICKY else START_NOT_STICKY
+        }
 
-        when (intent?.action) {
+        // Sanitize stale or corrupted stopwatch state before posting
+        sanitizeStopwatchState()
+
+        val isNewUserStart = action == ACTION_START || action == ACTION_RESUME
+        if (isNewUserStart) {
+            TimerStopwatchManager.stopwatchNotificationDismissedByUser = false
+            cancelStaleNotification()
+        }
+
+        when (action) {
             ACTION_START -> startStopwatch()
-
             ACTION_STOP -> stopStopwatch()
-
             ACTION_RESUME -> resumeStopwatch()
-
             ACTION_LAP -> recordLap()
-
             ACTION_CANCEL -> {
+                TimerStopwatchManager.stopwatchNotificationDismissedByUser = false
                 TimerStopwatchManager.setStopwatch(
                     running = false,
                     startRealtime = 0L,
@@ -80,7 +85,6 @@ class StopwatchService : Service() {
                     laps = emptyList()
                 )
             }
-
             else -> {
                 if (!TimerStopwatchManager.stopwatch.value.hasSession) {
                     shutdown()
@@ -94,26 +98,46 @@ class StopwatchService : Service() {
             return START_NOT_STICKY
         }
 
-        startTicker()
+        // Ensure foreground contract on service entry, and only update notification on actual state transitions
+        if (!isForeground) {
+            promoteToForeground(buildNotification(preferences))
+        }
+        if (!TimerStopwatchManager.stopwatchNotificationDismissedByUser) {
+            scope.launch { postTransitionNotification() }
+        }
+
         return START_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
-        tickerJob?.cancel()
+        isForeground = false
         scope.cancel()
         super.onDestroy()
+    }
+
+    private fun sanitizeStopwatchState() {
+        val state = TimerStopwatchManager.stopwatch.value
+        if (state.running && state.startRealtime <= 0L) {
+            TimerStopwatchManager.setStopwatch(
+                running = false,
+                startRealtime = 0L,
+                elapsedMillis = state.elapsedMillis.coerceAtLeast(0L),
+                laps = state.laps
+            )
+        }
     }
 
     private fun startStopwatch() {
         val state = TimerStopwatchManager.stopwatch.value
         if (state.running) return
-        val base = SystemClock.elapsedRealtime() - state.elapsedMillis
+        val elapsed = state.elapsedMillis.coerceAtLeast(0L)
+        val base = SystemClock.elapsedRealtime() - elapsed
         TimerStopwatchManager.setStopwatch(
             running = true,
             startRealtime = base,
-            elapsedMillis = state.elapsedMillis,
+            elapsedMillis = elapsed,
             laps = state.laps
         )
     }
@@ -121,7 +145,7 @@ class StopwatchService : Service() {
     private fun stopStopwatch() {
         val state = TimerStopwatchManager.stopwatch.value
         if (!state.running) return
-        val elapsed = state.liveMillis
+        val elapsed = state.liveMillis.coerceAtLeast(0L)
         TimerStopwatchManager.setStopwatch(
             running = false,
             startRealtime = 0L,
@@ -133,10 +157,11 @@ class StopwatchService : Service() {
     private fun resumeStopwatch() {
         val state = TimerStopwatchManager.stopwatch.value
         if (state.running || state.elapsedMillis <= 0L) return
+        val elapsed = state.elapsedMillis.coerceAtLeast(0L)
         TimerStopwatchManager.setStopwatch(
             running = true,
-            startRealtime = SystemClock.elapsedRealtime() - state.elapsedMillis,
-            elapsedMillis = state.elapsedMillis,
+            startRealtime = SystemClock.elapsedRealtime() - elapsed,
+            elapsedMillis = elapsed,
             laps = state.laps
         )
     }
@@ -144,38 +169,45 @@ class StopwatchService : Service() {
     private fun recordLap() {
         val state = TimerStopwatchManager.stopwatch.value
         if (!state.running) return
-        TimerStopwatchManager.addStopwatchLap(state.liveMillis)
+        TimerStopwatchManager.addStopwatchLap(state.liveMillis.coerceAtLeast(0L))
     }
 
-    private fun startTicker() {
-        if (tickerJob?.isActive == true) return
-        tickerJob = scope.launch {
-            while (isActive) {
-                if (!tick()) return@launch
-                delay(TICK_INTERVAL_MS)
+    private fun cancelStaleNotification() {
+        runCatching {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.cancel(NOTIFICATION_ID)
+        }
+    }
+
+    private suspend fun postTransitionNotification() {
+        if (!TimerStopwatchManager.stopwatch.value.hasSession) return
+        if (TimerStopwatchManager.stopwatchNotificationDismissedByUser) return
+
+        activeChannelId = nowBar.ensureChannel(
+            CHANNEL_ID,
+            getString(R.string.now_bar_channel_stopwatch),
+            getString(R.string.now_bar_channel_stopwatch_description)
+        )
+        preferences = settings.currentNowBarPreferences()
+        val notification = buildNotification(preferences)
+        withContext(Dispatchers.Main) {
+            if (!TimerStopwatchManager.stopwatch.value.hasSession) return@withContext
+            if (TimerStopwatchManager.stopwatchNotificationDismissedByUser) return@withContext
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            try {
+                if (!isForeground) {
+                    promoteToForeground(notification)
+                } else {
+                    manager.notify(NOTIFICATION_ID, notification)
+                }
+                nowBar.logPromotionDiagnostics(TAG, notification, NOTIFICATION_ID, activeChannelId)
+            } catch (e: Exception) {
+                Log.e(TAG, "Unable to post stopwatch notification", e)
             }
         }
     }
 
-    private suspend fun tick(): Boolean {
-        if (!TimerStopwatchManager.stopwatch.value.hasSession) return false
-        postNotification()
-        return true
-    }
-
-    private suspend fun postNotification() {
-        if (!TimerStopwatchManager.stopwatch.value.hasSession) return
-        preferences = settings.currentNowBarPreferences()
-        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        try {
-            manager.notify(NOTIFICATION_ID, buildNotification(preferences))
-        } catch (e: Exception) {
-            Log.e(TAG, "Unable to update the ongoing notification", e)
-        }
-    }
-
-    private fun ensureForeground() {
-        val notification = buildNotification(preferences)
+    private fun promoteToForeground(notification: Notification) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 startForeground(
@@ -186,16 +218,19 @@ class StopwatchService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            isForeground = true
+            nowBar.logPromotionDiagnostics(TAG, notification, NOTIFICATION_ID, activeChannelId)
         } catch (e: Exception) {
             Log.e(TAG, "Unable to enter the foreground", e)
+            isForeground = false
             stopSelf()
         }
     }
 
     private fun shutdown() {
-        tickerJob?.cancel()
-        tickerJob = null
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        cancelStaleNotification()
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        isForeground = false
         stopSelf()
     }
 
@@ -203,7 +238,8 @@ class StopwatchService : Service() {
         val state = TimerStopwatchManager.stopwatch.value
         val accent = preferences.accentArgb
 
-        val timeText = NowBarFormatting.stopwatchTime(state.liveMillis)
+        val elapsedMs = state.liveMillis.coerceAtLeast(0L)
+        val timeText = NowBarFormatting.stopwatchTime(elapsedMs)
         val subtitle = NowBarFormatting.stopwatchSubtitle(
             lapCount = state.laps.size,
             latestLapSplit = state.latestLapSplit,
@@ -234,20 +270,28 @@ class StopwatchService : Service() {
 
         val badgeIcon = nowBar.largeIcon(NowBarNotification.Kind.STOPWATCH, accent, preferences.isDark)
 
-        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, activeChannelId)
             .setSmallIcon(R.drawable.ic_stat_nowbar)
             .setContentTitle(getString(R.string.tab_stopwatch))
             .setContentText(timeText)
+            .setSubText(subtitle)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(timeText).setSummaryText(subtitle))
             .setLargeIcon(badgeIcon)
             .setContentIntent(nowBar.openAppPendingIntent(NowBarNotification.INITIAL_TAB_STOPWATCH))
+            .setDeleteIntent(
+                nowBar.actionPendingIntent(
+                    ACTION_NOTIFICATION_DISMISSED,
+                    NowBarNotification.TARGET_STOPWATCH,
+                    NowBarNotification.DELETE_STOPWATCH_REQUEST
+                )
+            )
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setAutoCancel(false)
-            .setShowWhen(false)
             .setCategory(NotificationCompat.CATEGORY_STOPWATCH)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setColor(accent)
-            .setColorized(true)
             .addAction(
                 buildNotificationAction(
                     this,
@@ -273,7 +317,29 @@ class StopwatchService : Service() {
                 )
             )
 
-        builder.addExtras(buildNowBarExtras(timeText, subtitle, accent, badgeIcon))
+        val pausedChipLabel: String?
+        if (state.running) {
+            val startBaseMs = (System.currentTimeMillis() - elapsedMs).coerceAtLeast(0L)
+            builder.setWhen(startBaseMs)
+            builder.setUsesChronometer(true)
+            builder.setChronometerCountDown(false)
+            builder.setShowWhen(true)
+            pausedChipLabel = null
+        } else {
+            builder.setUsesChronometer(false)
+            builder.setShowWhen(false)
+            pausedChipLabel = getString(R.string.now_bar_paused_chip)
+        }
+
+        builder.addExtras(
+            nowBar.buildLiveUpdateExtras(
+                formattedTime = timeText,
+                subtitleText = subtitle,
+                accentColorInt = accent,
+                badgeBitmap = badgeIcon,
+                pausedChipText = pausedChipLabel
+            )
+        )
         return builder.build()
     }
 
@@ -291,67 +357,42 @@ class StopwatchService : Service() {
             .setShowsUserInterface(false)
             .build()
 
-    private fun buildNowBarExtras(
-        formattedTime: String,
-        subtitleText: String,
-        accentColorInt: Int,
-        badgeBitmap: Bitmap
-    ): Bundle = Bundle().apply {
-        putBoolean("android.requestPromotedOngoing", true)
-        putString("android.shortCriticalText", formattedTime)
-        putInt("android.ongoingActivityNoti.style", 1)
-        putString("android.ongoingActivityNoti.primaryInfo", formattedTime)
-        putString("android.ongoingActivityNoti.secondaryInfo", subtitleText)
-        putString("android.ongoingActivityNoti.nowbarPrimaryInfo", formattedTime)
-        putString("android.ongoingActivityNoti.nowbarSecondaryInfo", subtitleText)
-        putInt("android.ongoingActivityNoti.chipBgColor", accentColorInt)
-        putParcelable(
-            "android.ongoingActivityNoti.chipIcon",
-            Icon.createWithBitmap(badgeBitmap)
-        )
-        putString("android.ongoingActivityNoti.chipExpandedText", formattedTime)
-
-        putInt("android.ongoingActivityNoti.actionType", 1)
-        putInt("android.ongoingActivityNoti.actionPrimarySet", 0)
-    }
-
     companion object {
         private const val TAG = "StopwatchService"
 
         const val NOTIFICATION_ID = 42002
-        const val CHANNEL_ID = "lucid_stopwatch_ongoing"
+        const val CHANNEL_ID = "lucid_stopwatch_nowbar"
 
         const val ACTION_START = "com.lucid.alarm.stopwatch.START"
         const val ACTION_STOP = "com.lucid.alarm.stopwatch.STOP"
         const val ACTION_RESUME = "com.lucid.alarm.stopwatch.RESUME"
         const val ACTION_LAP = "com.lucid.alarm.stopwatch.LAP"
         const val ACTION_CANCEL = "com.lucid.alarm.stopwatch.CANCEL"
-
-        private const val TICK_INTERVAL_MS = 1_000L
+        const val ACTION_NOTIFICATION_DISMISSED = "com.lucid.alarm.stopwatch.NOTIFICATION_DISMISSED"
 
         fun start(context: Context) {
             val intent = Intent(context, StopwatchService::class.java).apply { action = ACTION_START }
-            ContextCompat.startForegroundService(context, intent)
+            NowBarNotification.safeStartForegroundService(context, intent)
         }
 
         fun stop(context: Context) {
             val intent = Intent(context, StopwatchService::class.java).apply { action = ACTION_STOP }
-            ContextCompat.startForegroundService(context, intent)
+            NowBarNotification.safeStartForegroundService(context, intent)
         }
 
         fun resume(context: Context) {
             val intent = Intent(context, StopwatchService::class.java).apply { action = ACTION_RESUME }
-            ContextCompat.startForegroundService(context, intent)
+            NowBarNotification.safeStartForegroundService(context, intent)
         }
 
         fun lap(context: Context) {
             val intent = Intent(context, StopwatchService::class.java).apply { action = ACTION_LAP }
-            ContextCompat.startForegroundService(context, intent)
+            NowBarNotification.safeStartForegroundService(context, intent)
         }
 
         fun cancel(context: Context) {
             val intent = Intent(context, StopwatchService::class.java).apply { action = ACTION_CANCEL }
-            ContextCompat.startForegroundService(context, intent)
+            NowBarNotification.safeStartForegroundService(context, intent)
         }
     }
 }

@@ -20,6 +20,9 @@ interface AlarmDao {
     @Query("SELECT * FROM alarms WHERE isEnabled = 1 AND deletedAt = 0")
     fun getActiveAlarmsSync(): List<AlarmEntity>
 
+    @Query("SELECT * FROM alarms WHERE deletedAt = 0 AND (isEnabled = 1 OR skipUntilEpochMillis > 0)")
+    fun getActiveOrSkippedAlarmsSync(): List<AlarmEntity>
+
     @Query("SELECT * FROM alarms WHERE id = :id")
     fun getAlarmById(id: Int): AlarmEntity?
 
@@ -83,7 +86,7 @@ interface AlarmDao {
     @Query("UPDATE alarms SET groupName = :groupName WHERE id IN (:ids)")
     fun assignGroup(ids: List<Int>, groupName: String)
 
-    @Query("UPDATE alarms SET isEnabled = :enabled WHERE id IN (:ids)")
+    @Query("UPDATE alarms SET isEnabled = :enabled, skipUntilEpochMillis = 0 WHERE id IN (:ids)")
     fun setEnabled(ids: List<Int>, enabled: Boolean)
 
     @Query("UPDATE alarms SET sortOrder = :order WHERE id = :id")

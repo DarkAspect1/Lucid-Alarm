@@ -12,8 +12,8 @@ android {
         applicationId = "com.lucid.alarm"
         minSdk = 31
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.5.1"
+        versionCode = 10
+        versionName = "1.5.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

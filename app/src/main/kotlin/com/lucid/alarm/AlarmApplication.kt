@@ -6,6 +6,7 @@ import com.lucid.alarm.data.TimerRepository
 import com.lucid.alarm.repository.AlarmRepository
 import com.lucid.alarm.repository.WorldClockRepository
 import com.lucid.alarm.service.AlarmAudioService
+import com.lucid.alarm.widget.ClockWidgetUpdater
 
 class AlarmApplication : Application() {
     companion object {
@@ -23,5 +24,6 @@ class AlarmApplication : Application() {
         super.onCreate()
         instance = this
         AlarmAudioService.initSilentAlarmChannels(this)
+        ClockWidgetUpdater.initialize(this)
     }
 }

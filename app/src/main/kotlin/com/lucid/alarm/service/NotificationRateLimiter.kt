@@ -14,7 +14,7 @@ object NotificationRateLimiter {
         try {
             val gap = maxOf(minGapMs, MIN_GLOBAL_NOTIFY_GAP_MS)
             val now = SystemClock.elapsedRealtime()
-            val elapsed = now - lastPostElapsedRealtime
+            val elapsed = (now - lastPostElapsedRealtime).coerceAtLeast(0L)
             if (elapsed < gap) {
                 delay(gap - elapsed)
             }
